@@ -94,13 +94,14 @@ class Local3Ledger:
         if any(row.get("protocol_sha256") != job["protocol_sha256"] for row in rows):
             raise PackageFatal("Local3 MLP attempt ledger belongs to a different protocol")
         self.used, self.active = len(rows), None
+        self.limit = job.get("mlp_attempt_limit", MLP_ATTEMPT_LIMIT)
 
     def charge(self, purpose, solution_id):
         check_deadline(self.job)
         if self.active is not None:
             raise PackageFatal("Previous charged MLP action was not completed")
-        if self.used >= MLP_ATTEMPT_LIMIT:
-            raise DigitsDeadline("Global 2700-action Local3 MLP allowance exhausted")
+        if self.used >= self.limit:
+            raise DigitsDeadline(f"Local3 MLP allowance of {self.limit} total actions exhausted")
         now = time.perf_counter()
         self.used += 1
         row = dict(event="mlp_attempt", attempt=self.used, job=self.job["job"],
@@ -165,14 +166,18 @@ def assert_same_result(left, right, labels):
             raise PackageFatal("Stored validation logits do not reproduce recorded CE/accuracy")
     if left.get("status") != "finite":
         return
-    if not torch.equal(left["logits"], right["logits"]):
-        raise PackageFatal("C0/C1 validation logits differ at rtol=0, atol=0")
+    def same_bytes(first, second):
+        return (first.shape == second.shape and first.dtype == second.dtype
+                and torch.equal(first.contiguous().view(torch.uint8), second.contiguous().view(torch.uint8)))
+
+    if not same_bytes(left["logits"], right["logits"]):
+        raise PackageFatal("C0/C1 validation logits differ bitwise")
     if left["operators"].keys() != right["operators"].keys():
         raise PackageFatal("C0/C1 operator scopes differ")
     for path, operator in left["operators"].items():
         for name in ("weight", "bias"):
-            if not torch.equal(operator[name], right["operators"][path][name]):
-                raise PackageFatal("C0/C1 reconstructed dense operators differ at rtol=0, atol=0")
+            if not same_bytes(operator[name], right["operators"][path][name]):
+                raise PackageFatal("C0/C1 reconstructed dense operators differ bitwise")
 
 
 class Local3FullEvaluator:
