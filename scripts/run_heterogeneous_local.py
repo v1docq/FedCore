@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
 
 
@@ -158,8 +159,10 @@ def _observe_child(plan_path, plan, out, counters, *, uuid, deadline, batch, win
     if batch is not None:
         command.extend(("--batch", str(batch), "--window", str(window)))
     command.extend(("--deadline", str(worker_deadline)))
-    temp = out / "tmp"
-    temp.mkdir()
+    scratch = Path("D:/FedCore-local-tmp")
+    scratch.mkdir(exist_ok=True)
+    temp = Path(tempfile.mkdtemp(prefix="fedcore-", dir=scratch))
+    publish(out / "scratch.json", dict(directory=str(temp)))
     env = dict(os.environ, CUDA_VISIBLE_DEVICES=uuid or "-1", OMP_NUM_THREADS="2", MKL_NUM_THREADS="2",
                OPENBLAS_NUM_THREADS="2", NUMEXPR_NUM_THREADS="2", PYTHONDONTWRITEBYTECODE="1",
                TMPDIR=str(temp), TMP=str(temp), TEMP=str(temp), PYTHONUTF8="1",
@@ -279,7 +282,8 @@ def worker(args):
                                provenance=dict(model_sha=MODEL_SHA, inputs=plan["inputs"], gpu=binding,
                                                calibration_sha=cv.calibration_sha))
     elif stage == "pilot":
-        result = run_pilot(cv, out, args.deadline)
+        previous = Path(plan["prior_log"]).parent if plan.get("prior_log") else None
+        result = run_pilot(cv, out, args.deadline, previous=previous)
     else:
         result = run_searches(cv, out, plan["pilot"], args.deadline)
     require_time(args.deadline)
@@ -304,7 +308,6 @@ def launch(args):
     root = Path(args.output).resolve()
     if root.drive.upper() != "D:":
         raise ValueError("The local run and intermediate files belong on drive D:")
-    root.mkdir()
     start = time.perf_counter()
     deadline = start + WINDOWS[args.stage]
     filenames = {name: str(Path(getattr(args, name)).resolve(strict=True)) if getattr(args, name) else None
@@ -313,10 +316,30 @@ def launch(args):
                 source_revision=subprocess.check_output(("git","rev-parse","HEAD"), cwd=ROOT, text=True).strip(),
                 source_files=_source_files(), hard_deadline=deadline, started_at=start, **filenames)
     plan["inputs"] = {name: sha(plan[name]) for name in ("pilot", "search", "noise") if plan[name]}
+    if args.resume_pilot_from:
+        if args.stage != "pilot":
+            raise ValueError("Only the stopped local pilot has a continuation")
+        previous = Path(args.resume_pilot_from).resolve(strict=True)
+        original_path = previous / "plan.json"
+        original = json.loads(original_path.read_text(encoding="utf-8"))
+        previous_work = previous / "work"
+        supervisor = json.loads((previous_work / "supervisor.json").read_text(encoding="utf-8"))
+        if (original["stage"] != "pilot" or original.get("prior_log") or supervisor["status"] != "failed"
+                or not supervisor["owned_gone"] or original["hard_deadline"] - original["started_at"] != WINDOWS["pilot"]
+                or start < original["started_at"] or any(original[key] != plan[key] for key in ("uuid", "checkpoint", "data_root"))):
+            raise ValueError("The previous pilot window or resource shutdown cannot be verified")
+        deadline = original["hard_deadline"]
+        require_time(deadline, reserve=300.)
+        plan.update(hard_deadline=deadline, started_at=original["started_at"], resumed_at=start)
+        for key, path in {"prior_plan": original_path, "prior_log": previous_work / "pilot.jsonl",
+                          "prior_failure": previous_work / "Q_only" / "receipt.json"}.items():
+            plan[key] = str(path)
+            plan["inputs"][key] = sha(path)
     if args.stage == "cpu_timing":
         plan["selection"] = str(Path(plan["search"]).parent / "selection.json")
         plan["inputs"]["selection"] = sha(plan["selection"])
     _verify_source(plan)
+    root.mkdir()
     plan_path = root / "plan.json"
     publish(plan_path, plan)
     try:
@@ -352,6 +375,7 @@ def main():
     mode.add_argument("--worker", help=argparse.SUPPRESS)
     for name in ("uuid", "output", "checkpoint", "data-root", "pilot", "search", "noise", "job"):
         parser.add_argument("--" + name)
+    parser.add_argument("--resume-pilot-from")
     for name in ("batch", "window"):
         parser.add_argument("--" + name, type=int)
     parser.add_argument("--deadline", type=float)

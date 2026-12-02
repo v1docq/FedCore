@@ -26,13 +26,17 @@ def test_selection_filters_quality_and_late_results_before_canonical_tiebreak():
 
 def test_pilot_gate_counts_the_slowest_standard_cycle_and_both_repeats():
     rows = {name: dict(seconds=95., bytes=450, quality={"accuracy": .8, "cross_entropy": .4})
-            for name in RECIPES + ("dense_repeat", "hybrid_repeat")}
+            for name in RECIPES + ("S0", "dense_repeat", "hybrid_repeat")}
     assert pilot_gate(rows)["ready_for_search"]
     rows["Q_only"]["seconds"] = 100.1
     assert not pilot_gate(rows)["ready_for_search"]
     rows["Q_only"]["seconds"] = 80.
     rows["hybrid_repeat"]["bytes"] += 1
     assert not pilot_gate(rows)["ready_for_search"]
+    rows["hybrid_repeat"]["bytes"] -= 1
+    rows.pop("Q_only")
+    result = pilot_gate(rows)
+    assert result["repeats_match"] and not result["ready_for_search"] and result["missing_cycles"] == ["Q_only"]
 
 
 def test_timing_control_requires_independent_windows_and_an_admitted_metric():

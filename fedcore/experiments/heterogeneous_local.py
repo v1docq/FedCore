@@ -20,6 +20,8 @@ RECOVERY_UPDATES = 200
 RECIPES = ("dense_recovery", "uniform_P", "uniform_SVD", "Q_only",
            "uniform_P_SVD", "uniform_P_Q", "uniform_SVD_Q",
            "uniform_P_SVD_Q", "mixed_eight_families")
+PILOT_SEQUENCE = (("S0", "dense_recovery"), *((name, name) for name in RECIPES),
+                  ("dense_repeat", "dense_recovery"), ("hybrid_repeat", "uniform_P_SVD_Q"))
 ORDERS = ((101, ("E0", "E1", "E2")), (211, ("E2", "E1", "E0")))
 WINDOWS = dict(noise=2700, pilot=5400, search=21600, cpu_timing=1800, gpu_timing=1800)
 
@@ -91,14 +93,16 @@ def repeat_ok(first, second, dense):
 
 
 def pilot_gate(rows):
-    standard = [rows[name] for name in RECIPES + ("dense_repeat", "hybrid_repeat")]
+    fixed = RECIPES + ("dense_repeat", "hybrid_repeat")
+    standard = [rows[name] for name in fixed if name in rows]
+    missing = [name for name, _ in PILOT_SEQUENCE if name not in rows]
     dense = rows["dense_recovery"]["quality"]
     stable = (repeat_ok(rows["dense_recovery"], rows["dense_repeat"], dense)
               and repeat_ok(rows["uniform_P_SVD_Q"], rows["hybrid_repeat"], dense))
     longest = max(row["seconds"] for row in standard)
     return dict(repeats_match=stable, longest_full_cycle_seconds=longest,
-                ready_for_search=stable and all(math.isfinite(row["seconds"]) and 0 < row["seconds"] <= 100.
-                                               for row in standard))
+                missing_cycles=missing, ready_for_search=not missing and stable and
+                all(math.isfinite(row["seconds"]) and 0 < row["seconds"] <= 100. for row in standard))
 
 
 def load_source(checkpoint):
@@ -231,15 +235,44 @@ class LocalCV:
         return self.compile(variant, space)
 
 
-def run_pilot(cv, output, deadline):
+def pilot_resume_prefix(work):
+    """Resume only untouched recipes after the observed Windows export failure."""
+    rows = {}
+    failed_index = next(index for index, (name, _) in enumerate(PILOT_SEQUENCE) if name == "Q_only")
+    prefix = [name for name, _ in PILOT_SEQUENCE[:failed_index]]
+    for line in (work / "pilot.jsonl").read_text(encoding="utf-8").splitlines():
+        row = json.loads(line)
+        name = row.pop("name")
+        if name in rows:
+            raise ValueError("Duplicated pilot cycle in the saved prefix")
+        rows[name] = row
+        _check_artifact(row, pilot_root=work)
+        receipt = json.loads((work / name / "receipt.json").read_text(encoding="utf-8"))
+        if receipt["status"] != "succeeded" or receipt["manifest_sha"] != row["manifest_sha"]:
+            raise ValueError("The saved pilot cycle receipt differs")
+    failed = json.loads((work / "Q_only" / "receipt.json").read_text(encoding="utf-8"))
+    message = failed.get("failure", {}).get("message", "")
+    pending = PILOT_SEQUENCE[failed_index + 1:]
+    if (list(rows) != prefix or (failed["sgd_attempted"], failed["sgd_completed"]) != (200, 200)
+            or failed["status"] != "failed" or "FileNotFoundError" not in message
+            or "float-inferred.onnx" not in message or any((work / name).exists() for name, _ in pending)):
+        raise ValueError("Expected the exact stopped Q-only prefix and untouched recipes")
+    return rows, pending
+
+
+def run_pilot(cv, output, deadline, *, previous=None):
     from fedcore.algorithm.heterogeneous import genotype_payload
     from .heterogeneous_pilot import fixed_genotypes
 
     genotypes = fixed_genotypes(cv.space, RECIPES)
-    publish(output / "recipes.json", {name: genotype_payload(value) for name, value in genotypes.items()})
-    scheduled = [("S0", "dense_recovery"), *((name, name) for name in RECIPES),
-                 ("dense_repeat", "dense_recovery"), ("hybrid_repeat", "uniform_P_SVD_Q")]
-    rows = {}
+    recipes = {name: genotype_payload(value) for name, value in genotypes.items()}
+    publish(output / "recipes.json", recipes)
+    if previous is not None:
+        rows, scheduled = pilot_resume_prefix(previous)
+        if json.loads((previous / "recipes.json").read_text(encoding="utf-8")) != recipes:
+            raise ValueError("The resumed pilot uses different recipes")
+    else:
+        rows, scheduled = {}, PILOT_SEQUENCE
     for name, prototype in scheduled:
         require_time(deadline)
         begin = time.perf_counter()
@@ -255,7 +288,8 @@ def run_pilot(cv, output, deadline):
                               - row.get("placement", {}).get("seconds", 0.))
         rows[name] = row
         append(output / "pilot.jsonl", name=name, **row)
-    result = dict(rows=rows, gate=pilot_gate(rows), model_sha=MODEL_SHA,
+    result = dict(status="partial" if previous is not None else "completed",
+                  rows=rows, gate=pilot_gate(rows), model_sha=MODEL_SHA,
                   roles_sha=cv.data.roles.sha256, calibration_rows=2000)
     publish(output / "pilot.json", result)
     return result
