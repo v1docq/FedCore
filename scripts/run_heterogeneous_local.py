@@ -1,0 +1,395 @@
+"""Bounded Windows runner for the local ResNet18 pilot, Evo and timing windows."""
+import argparse
+import csv
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from fedcore.experiments.heterogeneous_local import (  # noqa: E402
+    MODEL_SHA, RSS_LIMIT, WINDOWS, append, publish, require_time, sha,
+)
+from fedcore.experiments.compression_search_cpu_observation import OwnedWindowsTree  # noqa: E402
+
+
+GIB = 1024**3
+MIB = 1024**2
+GPU_STAGES = {"noise", "pilot", "search", "gpu_timing"}
+TIMING_STAGES = {"noise", "cpu_timing", "gpu_timing"}
+
+
+def _nvidia_query(uuid, query):
+    kind, fields = query.split("=", 1)
+    command = ("nvidia-smi", "--id=" + uuid, kind + "=" + fields, "--format=csv,noheader,nounits")
+    result = subprocess.run(command, capture_output=True, text=True, check=True, timeout=3,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    raw = result.stdout.strip()
+    return [] if raw == "No running processes found" else list(csv.reader(raw.splitlines(), skipinitialspace=True))
+
+
+def gpu_snapshot(uuid):
+    fields = "--query-gpu=uuid,name,driver_version,memory.total,memory.free,utilization.gpu,temperature.gpu,clocks.sm,pstate"
+    row, = _nvidia_query(uuid, fields)
+    actual, name, driver, total, free, utilization, temperature, clock, power_state = row
+    if actual.lower() != uuid.lower() or "RTX 4080" not in name:
+        raise ValueError("This profile is restricted to the declared local RTX 4080")
+    pids = sorted({int(row[0]) for row in _nvidia_query(uuid, "--query-compute-apps=pid")})
+    return dict(uuid=actual, name=name, driver=driver, total_bytes=int(total) * MIB,
+                free_bytes=int(free) * MIB, utilization=int(utilization),
+                temperature_c=int(temperature), clock_mhz=int(clock), power_state=power_state, pids=pids)
+
+
+class ComputeCounters:
+    def __init__(self):
+        import win32pdh as pdh
+        self.pdh = pdh
+        self.query = pdh.OpenQuery()
+        try:
+            self.counter = pdh.AddEnglishCounter(self.query, r"\GPU Engine(*)\Utilization Percentage")
+            pdh.CollectQueryData(self.query)
+        except BaseException:
+            self.close()
+            raise
+
+    def active(self):
+        self.pdh.CollectQueryData(self.query)
+        samples = self.pdh.GetFormattedCounterArray(self.counter, self.pdh.PDH_FMT_DOUBLE)
+        if not samples or not any(name.startswith("pid_") for name in samples):
+            raise RuntimeError("Windows GPU Engine counters are unavailable")
+        return {name: value for name, value in samples.items()
+                if name.startswith("pid_") and name.lower().split("engtype_")[-1].startswith(("compute", "cuda"))
+                and value > 0.1}
+
+    def close(self):
+        self.pdh.CloseQuery(self.query)
+
+
+def _process_births(pids):
+    import psutil
+    result = {}
+    for pid in pids:
+        try:
+            result[pid] = psutil.Process(pid).create_time()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            result[pid] = None
+    return result
+
+
+def _resources(path, uuid, counters):
+    import psutil
+    system = Path(os.environ["SystemDrive"] + os.sep)
+    gpu = gpu_snapshot(uuid) if uuid else None
+    if gpu is not None:
+        gpu.update(compute=counters.active(), pid_births=_process_births(gpu["pids"]))
+    return dict(at=time.perf_counter(), ram_free=psutil.virtual_memory().available,
+                system_free=psutil.disk_usage(str(system)).free,
+                data_free=psutil.disk_usage(str(path)).free,
+                gpu=gpu)
+
+
+def preflight(path, uuid, counters, deadline):
+    import psutil
+    quiet = []
+    for _ in range(30):
+        require_time(deadline)
+        cpu = psutil.cpu_percent(interval=.3)
+        row = _resources(path, uuid, counters)
+        gpu = row["gpu"]
+        row["cpu_pct"] = cpu
+        if (cpu > 25 or row["ram_free"] < 8 * GIB or row["system_free"] < 20 * GIB
+                or row["data_free"] < 100 * GIB or
+                gpu and (gpu["utilization"] > 10 or gpu["free_bytes"] < 12 * GIB or gpu["compute"])):
+            quiet.clear()
+        else:
+            quiet.append(row)
+        append(path / "preflight.jsonl", **row, quiet_count=len(quiet))
+        if len(quiet) == 3:
+            return quiet
+        time.sleep(.7)
+    raise RuntimeError("Local window did not get three consecutive quiet resource samples")
+
+
+def _source_files():
+    paths = (
+        "scripts/run_heterogeneous_local.py", "fedcore/experiments/quantization_pilot_guard.py",
+        "fedcore/experiments/compression_search_cpu_observation.py",
+        "fedcore/experiments/heterogeneous_local.py", "fedcore/experiments/heterogeneous_local_timing.py",
+        "fedcore/experiments/heterogeneous_data.py", "fedcore/experiments/heterogeneous_runtime.py",
+        "fedcore/algorithm/heterogeneous/backend.py", "fedcore/algorithm/heterogeneous/cv.py",
+        "fedcore/algorithm/heterogeneous/policy.py", "fedcore/algorithm/heterogeneous/search.py",
+        "fedcore/algorithm/low_rank/grammar_search.py",
+    )
+    return {name: sha(ROOT / name) for name in paths}
+
+
+def _verify_source(receipt):
+    if receipt["source_files"] != _source_files():
+        raise ValueError("Local executor source changed")
+    if sha(receipt["checkpoint"]) != MODEL_SHA:
+        raise ValueError("Frozen ResNet18 checkpoint changed")
+    for name, digest in receipt["inputs"].items():
+        if sha(receipt[name]) != digest:
+            raise ValueError(f"{name} changed after local plan seal")
+
+
+def _run_child(plan_path, out, *, deadline, batch=None, window=None):
+    plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    uuid = plan["uuid"] if plan["stage"] in GPU_STAGES else None
+    counters = ComputeCounters() if uuid else None
+    try:
+        return _observe_child(plan_path, plan, out, counters, uuid=uuid, deadline=deadline, batch=batch, window=window)
+    finally:
+        if counters:
+            counters.close()
+
+
+def _observe_child(plan_path, plan, out, counters, *, uuid, deadline, batch, window):
+    out.mkdir()
+    worker_deadline = deadline - (300. if plan["stage"] in ("pilot", "search") else 5.)
+    before = preflight(out, uuid, counters, worker_deadline)
+    publish(out / "preflight.json", before)
+    original_pids = before[-1]["gpu"]["pid_births"] if uuid else {}
+    command = [sys.executable, str(Path(__file__).resolve()), "--worker", str(plan_path), "--job", str(out)]
+    if batch is not None:
+        command.extend(("--batch", str(batch), "--window", str(window)))
+    command.extend(("--deadline", str(worker_deadline)))
+    scratch = Path("D:/FedCore-local-tmp")
+    scratch.mkdir(exist_ok=True)
+    temp = Path(tempfile.mkdtemp(prefix="fedcore-", dir=scratch))
+    publish(out / "scratch.json", dict(directory=str(temp)))
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES=uuid or "-1", OMP_NUM_THREADS="2", MKL_NUM_THREADS="2",
+               OPENBLAS_NUM_THREADS="2", NUMEXPR_NUM_THREADS="2", PYTHONDONTWRITEBYTECODE="1",
+               TMPDIR=str(temp), TMP=str(temp), TEMP=str(temp), PYTHONUTF8="1",
+               HF_HUB_OFFLINE="1", HF_DATASETS_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
+    require_time(worker_deadline)
+    with (out / "worker.log").open("xb") as log, (out / "stderr.log").open("xb") as errors:
+        tree, status, failure, terminated, gone, returncode = None, "failed", None, False, False, None
+        began = time.perf_counter()
+        try:
+            tree = OwnedWindowsTree(command, ROOT, log, errors, env=env)
+            last_gpu, last_snapshot, peak = 0., began, 0
+            while tree.active_count():
+                require_time(worker_deadline)
+                now = time.perf_counter()
+                if now - last_snapshot > 2:
+                    raise RuntimeError("Resource observation gap exceeded two seconds")
+                members = tree.capture()
+                rss = sum(row["rss_bytes"] for row in members)
+                live = {row["pid"] for row in members}
+                peak = max(peak, rss)
+                if rss > RSS_LIMIT:
+                    raise MemoryError("Observed process-tree RSS exceeded 12 GiB")
+                last_snapshot = now
+                for marker in (out / "active-request.json", out / "active-arm.json"):
+                    try:
+                        active = json.loads(marker.read_text(encoding="utf-8"))
+                    except FileNotFoundError:
+                        continue
+                    if marker.is_file():
+                        require_time(active["deadline"])
+                if now - last_gpu >= .75:
+                    row = _resources(out, uuid, counters)
+                    gpu = row["gpu"]
+                    append(out / "resources.jsonl", rss=rss, members=members, **row)
+                    if row["ram_free"] < 6*GIB or row["system_free"] < 15*GIB or row["data_free"] < 50*GIB:
+                        raise MemoryError("Available RAM or disk dropped below the local floor")
+                    if gpu:
+                        live.update(tree.pids())
+                        active_compute = {int(name.split("_")[1]) for name in gpu["compute"]}
+                        changed = {pid for pid, birth in gpu["pid_births"].items()
+                                   if pid not in original_pids or birth != original_pids[pid]}
+                        if gpu["free_bytes"] < 2 * GIB or (active_compute | changed) - live:
+                            raise RuntimeError("Insufficient GPU memory or unexpected GPU process")
+                    last_gpu = now
+                time.sleep(.12)
+            returncode = tree.poll()
+            if returncode != 0:
+                raise RuntimeError("Worker did not terminate cleanly: " + str(returncode))
+            if time.perf_counter() - last_snapshot > 2 or not (out / "resources.jsonl").is_file():
+                raise RuntimeError("Resource observation did not cover worker completion")
+            status = "completed"
+        except Exception as error:
+            failure = repr(error)
+        finally:
+            try:
+                if tree is not None:
+                    if tree.active_count():
+                        tree.terminate()
+                        terminated = True
+                    while tree.active_count() and time.perf_counter() < deadline:
+                        time.sleep(.02)
+                    gone = tree.active_count() == 0
+                    returncode = tree.poll()
+            finally:
+                if tree is not None:
+                    tree.close()
+            publish(out / "supervisor.json", dict(status=status, failure=failure, returncode=returncode,
+                owned_gone=gone, elapsed=time.perf_counter()-began, terminated=terminated,
+                peak_sampled_rss=locals().get("peak")))
+        if status != "completed" or not gone:
+            raise RuntimeError(f"Local worker stopped: {failure}. Evidence: {out}")
+    return json.loads((out / "result.json").read_text(encoding="utf-8"))
+
+
+def worker(args):
+    import torch
+    import onnx
+    import onnxruntime
+    from fedcore.experiments.heterogeneous_device import require_cuda_binding
+    from fedcore.experiments.heterogeneous_local import LocalCV, run_pilot, run_searches
+    from fedcore.experiments.heterogeneous_local_timing import timing_worker
+
+    plan_path, out = Path(args.worker), Path(args.job)
+    plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    _verify_source(plan)
+    stage = plan["stage"]
+    if stage not in WINDOWS or not 0 < args.deadline <= plan["hard_deadline"]:
+        raise ValueError("Worker is outside its original plan")
+    if (str(torch.__version__) != "2.2.0+cu121" or onnx.__version__ != "1.16.2"
+            or onnxruntime.__version__ != "1.18.1" or "CPUExecutionProvider" not in onnxruntime.get_available_providers()):
+        raise ValueError("Unsupported pinned Torch/ONNX/ORT environment")
+    torch.set_num_threads(2)
+    torch.set_num_interop_threads(1)
+    require_time(args.deadline)
+    binding = None
+    if stage in GPU_STAGES:
+        binding = require_cuda_binding(plan["uuid"])
+        torch.cuda.reset_peak_memory_stats(0)
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+        torch.backends.cudnn.benchmark = False
+        torch.backends.cudnn.deterministic = True
+    elif torch.cuda.is_available():
+        raise RuntimeError("CPU timing profile exposed a CUDA device")
+    publish(out / "runtime.json", dict(torch=str(torch.__version__), onnx=onnx.__version__,
+        ort=onnxruntime.__version__, gpu=binding, threads=torch.get_num_threads(),
+        matmul_tf32=torch.backends.cuda.matmul.allow_tf32, cudnn_tf32=torch.backends.cudnn.allow_tf32))
+    cv = LocalCV(plan["checkpoint"], plan["data_root"], args.deadline)
+    publish(out / "data.json", dict(dataset_sha=cv.data.fingerprint, roles_sha=cv.data.roles.sha256,
+        calibration_sha=cv.calibration_sha, checkpoint_sha=MODEL_SHA,
+        roles={name: len(getattr(cv.data.roles, name)) for name in ("fit", "calibration", "search", "report")}))
+    if stage in TIMING_STAGES:
+        if args.batch not in (1, 128) or args.window not in (1, 2):
+            raise ValueError("Timing batch or window differs from fixed plan")
+        result = timing_worker(stage, plan["checkpoint"], cv, out / "timing", args.deadline,
+                               args.batch, args.window, plan["pilot"], plan["search"], plan["noise"],
+                               provenance=dict(model_sha=MODEL_SHA, inputs=plan["inputs"], gpu=binding,
+                                               calibration_sha=cv.calibration_sha))
+    elif stage == "pilot":
+        previous = Path(plan["prior_log"]).parent if plan.get("prior_log") else None
+        result = run_pilot(cv, out, args.deadline, previous=previous)
+    else:
+        result = run_searches(cv, out, plan["pilot"], args.deadline)
+    require_time(args.deadline)
+    _verify_source(plan)
+    if binding is not None:
+        result["peak_torch_reserved_bytes"] = torch.cuda.max_memory_reserved(0)
+    publish(out / "result.json", result)
+
+
+def launch(args):
+    from fedcore.experiments.heterogeneous_device import validate_gpu_uuid
+    from fedcore.experiments.heterogeneous_local import pilot_gate
+
+    if sys.platform != "win32":
+        raise ValueError("The fixed local profile requires Windows")
+    if args.stage in GPU_STAGES:
+        validate_gpu_uuid(args.uuid)
+    elif args.uuid is not None:
+        raise ValueError("CPU timing uses an explicit CPU-only process")
+    required = {"search": ("pilot",), "cpu_timing": ("pilot", "search"), "gpu_timing": ("pilot", "noise")}
+    if not all(getattr(args, name) for name in ("output", "checkpoint", "data_root", *required.get(args.stage, ()))):
+        raise ValueError("Stage inputs or destination are missing")
+    root = Path(args.output).resolve()
+    if root.drive.upper() != "D:":
+        raise ValueError("The local run and intermediate files belong on drive D:")
+    start = time.perf_counter()
+    deadline = start + WINDOWS[args.stage]
+    filenames = {name: str(Path(getattr(args, name)).resolve(strict=True)) if getattr(args, name) else None
+                 for name in ("checkpoint", "data_root", "pilot", "search", "noise")}
+    if args.stage == "search":
+        pilot = json.loads(Path(filenames["pilot"]).read_text(encoding="utf-8"))
+        if pilot["status"] != "completed" or not pilot_gate(pilot["rows"])["ready_for_search"]:
+            raise ValueError("The local pilot must admit search before the GPU worker is created")
+    plan = dict(schema="fedcore-heterogeneous-local-v1", stage=args.stage, uuid=args.uuid,
+                source_revision=subprocess.check_output(("git","rev-parse","HEAD"), cwd=ROOT, text=True).strip(),
+                source_files=_source_files(), hard_deadline=deadline, started_at=start, **filenames)
+    plan["inputs"] = {name: sha(plan[name]) for name in ("pilot", "search", "noise") if plan[name]}
+    if args.resume_pilot_from:
+        if args.stage != "pilot":
+            raise ValueError("Only the stopped local pilot has a continuation")
+        previous = Path(args.resume_pilot_from).resolve(strict=True)
+        original_path = previous / "plan.json"
+        original = json.loads(original_path.read_text(encoding="utf-8"))
+        previous_work = previous / "work"
+        supervisor = json.loads((previous_work / "supervisor.json").read_text(encoding="utf-8"))
+        if (original["stage"] != "pilot" or original.get("prior_log") or supervisor["status"] != "failed"
+                or not supervisor["owned_gone"] or original["hard_deadline"] - original["started_at"] != WINDOWS["pilot"]
+                or start < original["started_at"] or any(original[key] != plan[key] for key in ("uuid", "checkpoint", "data_root"))):
+            raise ValueError("The previous pilot window or resource shutdown cannot be verified")
+        deadline = original["hard_deadline"]
+        require_time(deadline, reserve=300.)
+        plan.update(hard_deadline=deadline, started_at=original["started_at"], resumed_at=start)
+        for key, path in {"prior_plan": original_path, "prior_log": previous_work / "pilot.jsonl",
+                          "prior_failure": previous_work / "Q_only" / "receipt.json"}.items():
+            plan[key] = str(path)
+            plan["inputs"][key] = sha(path)
+    if args.stage == "cpu_timing":
+        plan["selection"] = str(Path(plan["search"]).parent / "selection.json")
+        plan["inputs"]["selection"] = sha(plan["selection"])
+    _verify_source(plan)
+    root.mkdir()
+    plan_path = root / "plan.json"
+    publish(plan_path, plan)
+    try:
+        summary = _run_stage(args.stage, plan_path, root, deadline)
+    except Exception as error:
+        publish(root / "failure.json", dict(error=type(error).__name__, reason=str(error),
+                elapsed=time.perf_counter() - start))
+        raise
+    publish(root / "summary.json", summary)
+    print(json.dumps(summary, allow_nan=False))
+
+
+def _run_stage(stage, plan_path, root, deadline):
+    if stage not in TIMING_STAGES:
+        result = _run_child(plan_path, root / "work", deadline=deadline)
+        return {k: result[k] for k in ("status", "gate") if k in result}
+    from fedcore.experiments.heterogeneous_local_timing import interval_report
+    rows = []
+    for window in (1, 2):
+        if window == 2:
+            require_time(deadline, reserve=65.)
+            time.sleep(60.)
+        for batch in ((1, 128) if window == 1 else (128, 1)):
+            rows.append(_run_child(plan_path, root / f"w{window}-b{batch}", deadline=deadline,
+                                   batch=batch, window=window))
+    return dict(stage=stage, by_batch_metric=interval_report(rows), sessions=rows)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--stage", choices=WINDOWS)
+    mode.add_argument("--worker", help=argparse.SUPPRESS)
+    for name in ("uuid", "output", "checkpoint", "data-root", "pilot", "search", "noise", "job"):
+        parser.add_argument("--" + name)
+    parser.add_argument("--resume-pilot-from")
+    for name in ("batch", "window"):
+        parser.add_argument("--" + name, type=int)
+    parser.add_argument("--deadline", type=float)
+    args = parser.parse_args()
+    if args.worker:
+        worker(args)
+    else:
+        launch(args)
+
+
+if __name__ == "__main__":
+    main()
