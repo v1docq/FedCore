@@ -295,6 +295,7 @@ def worker(args):
 
 def launch(args):
     from fedcore.experiments.heterogeneous_device import validate_gpu_uuid
+    from fedcore.experiments.heterogeneous_local import pilot_gate
 
     if sys.platform != "win32":
         raise ValueError("The fixed local profile requires Windows")
@@ -312,6 +313,10 @@ def launch(args):
     deadline = start + WINDOWS[args.stage]
     filenames = {name: str(Path(getattr(args, name)).resolve(strict=True)) if getattr(args, name) else None
                  for name in ("checkpoint", "data_root", "pilot", "search", "noise")}
+    if args.stage == "search":
+        pilot = json.loads(Path(filenames["pilot"]).read_text(encoding="utf-8"))
+        if pilot["status"] != "completed" or not pilot_gate(pilot["rows"])["ready_for_search"]:
+            raise ValueError("The local pilot must admit search before the GPU worker is created")
     plan = dict(schema="fedcore-heterogeneous-local-v1", stage=args.stage, uuid=args.uuid,
                 source_revision=subprocess.check_output(("git","rev-parse","HEAD"), cwd=ROOT, text=True).strip(),
                 source_files=_source_files(), hard_deadline=deadline, started_at=start, **filenames)
