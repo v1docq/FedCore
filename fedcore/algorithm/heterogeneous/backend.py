@@ -22,11 +22,12 @@ from fedcore.algorithm.low_rank.candidate_storage import (
 from fedcore.algorithm.low_rank.cv_execution import _calibration
 from fedcore.algorithm.low_rank.grammar_execution import StructuralInvalid, NumericalFailure, ResourceFailure
 from fedcore.algorithm.low_rank.plans import Violation
-from fedcore.algorithm.pruning.sparse.cv_channels import BLOCK_PATHS, validate_cv_model
+from fedcore.algorithm.pruning.sparse.cv_channels import BLOCK_PATHS, CVResidualConv2, validate_cv_model
 from .contracts import BackendContractError, PTQPlacement, fingerprint
 from .cv import HeterogeneousWorkflow, validate_workflow
 from .qdq_placement import (LEGACY_SCHEMA, PLACEMENT_SCHEMA, bind_placement_evidence, plan_output_placement,
                             remove_output_pairs, verify_placement_evidence)
+from .residual_onnx import verify_residual_onnx
 
 
 @dataclass(frozen=True)
@@ -140,9 +141,10 @@ def _fold_bn(model):
         block.conv1, block.bn1 = fuse(block.conv1, block.bn1), nn.Identity()
         if type(block.conv2) is nn.Sequential:
             block.conv2[1] = fuse(block.conv2[1], block.bn2)
-        else:
+            block.bn2 = nn.Identity()
+        elif type(block.conv2) is nn.Conv2d:
             block.conv2 = fuse(block.conv2, block.bn2)
-        block.bn2 = nn.Identity()
+            block.bn2 = nn.Identity()
         if block.downsample is not None:
             block.downsample[0] = fuse(block.downsample[0], block.downsample[1])
             block.downsample[1] = nn.Identity()
@@ -156,8 +158,12 @@ def _selected_convs(model, workflow):
     for region in workflow.ptq_regions:
         paths.append(region + ".conv1")
         block = model.get_submodule(region)
-        paths.extend((region + ".conv2.0", region + ".conv2.1")
-                     if type(block.conv2) is nn.Sequential else (region + ".conv2",))
+        if type(block.conv2) is CVResidualConv2:
+            paths.extend((region + ".conv2.base.0", region + ".conv2.base.1"))
+        elif type(block.conv2) is nn.Sequential:
+            paths.extend((region + ".conv2.0", region + ".conv2.1"))
+        else:
+            paths.append(region + ".conv2")
     return tuple(paths)
 
 
@@ -257,6 +263,8 @@ def _check_recovered(model, calibration, workflow):
     if failure is not None:
         raise BackendContractError("UncheckedWorkflow", str(failure))
     validate_cv_model(model, cpu=True)
+    if model.conv2_correction != workflow.conv2_correction:
+        raise BackendContractError("RepresentationMismatch", "Recovered correction does not match the compiled workflow")
     if any(layer.training for layer in model.modules()):
         raise BackendContractError("UnfrozenBatchNorm", "Freeze all recovered evaluation modes before export")
     if _calibration(calibration) != workflow.space.structural_space.calibration.fingerprint:
@@ -287,6 +295,9 @@ def validate_placement_backend(workflow, spec):
     failure = validate_workflow(workflow)
     if failure is not None:
         raise BackendContractError("UncheckedWorkflow", str(failure))
+    if workflow.conv2_correction is not None:
+        raise BackendContractError("UnsupportedConv2CorrectionBackend",
+                                   "The Conv2 correction profile requires CPU ONNX Runtime")
     if _workflow_placement(workflow) is not None:
         raise BackendContractError("UnsupportedPTQPlacementBackend",
                                    "Explicit PTQ placement requires CPU ONNX Runtime")
@@ -340,6 +351,7 @@ def export_onnx_qdq(model, calibration, workflow, destination, *, spec=BackendSp
                 reference = model(probe).detach().numpy()
             graph = onnx.load(str(float_path))
             onnx.checker.check_model(graph)
+            verify_residual_onnx(graph, model.representation_config(), {})
             selected = _conv_nodes(graph, selected_paths)
             if placement is not None:
                 boundaries = plan_output_placement(graph, selected, placement)
@@ -385,6 +397,7 @@ def export_onnx_qdq(model, calibration, workflow, destination, *, spec=BackendSp
             _check_placement_graph(graph)
             receipts = remove_output_pairs(graph, boundaries)
         coverage = inspect_qdq(graph, selected.values())
+        verify_residual_onnx(graph, model.representation_config(), selected)
         manifest = {"schema": LEGACY_SCHEMA, "backend": spec.runtime,
                     "cuda_binding": cuda_binding,
                     "backend_spec": asdict(spec), "workflow_fingerprint": workflow.fingerprint,
@@ -631,6 +644,7 @@ def _load_onnx_graph(path, manifest, *, expected_biases=None):
         _check_placement_graph(graph)
     verify_placement_evidence(graph, manifest, expected_biases=expected_biases)
     selected = manifest["selected_conv_nodes"]
+    verify_residual_onnx(graph, manifest["representation"], selected)
     coverage = [selected[path] for path in manifest["selected_conv_paths"]] if placement else list(selected.values())
     if manifest.get("qdq_verified_nodes") != coverage:
         raise BackendContractError("InvalidCoverage", "Manifest must preserve complete selected Conv coverage")

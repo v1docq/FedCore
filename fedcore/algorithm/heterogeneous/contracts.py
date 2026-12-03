@@ -170,6 +170,23 @@ class Sequence:
 
 
 @dataclass(frozen=True)
+class ResidualSum:
+    """Conv2 factors fan out from a common full-width port and sum in FP32."""
+
+    base: TensorRepresentation
+    correction: TensorRepresentation
+
+    def __post_init__(self):
+        a, b = self.base, self.correction
+        if (type(a) is not TensorRepresentation or type(b) is not TensorRepresentation
+                or a.kind is not Representation.FACTORS or b.kind is not Representation.FACTORS
+                or a.shape != b.shape or a.channel_coordinates != b.channel_coordinates
+                or a.channel_coordinates != "original_internal_channels"
+                or (a.rank + b.rank) * sum(a.shape) >= a.shape[0] * a.shape[1]):
+            raise ValueError("Both compact branches must share full channels and a profitable FP32 sum")
+
+
+@dataclass(frozen=True)
 class Scope:
     region: str
     recipe: Sequence
@@ -177,6 +194,7 @@ class Scope:
     read_closure: tuple[str, ...]
     write_closure: tuple[str, ...]
     external_channels: tuple[int, int]
+    conv2_sum: ResidualSum | None = field(default=None, metadata={"omit_none": True})
 
     def __post_init__(self):
         if (type(self.region) is not str or not self.region or type(self.recipe) is not Sequence
@@ -190,6 +208,11 @@ class Scope:
                 raise ValueError("Canonical complete read/write closures required")
         if any(s.dependency.source_version != self.source_version for s in self.recipe.steps):
             raise ValueError("Scope steps must retain their frozen source version")
+        if self.conv2_sum is not None and (
+                type(self.conv2_sum) is not ResidualSum or not self.recipe.steps
+                or self.recipe.steps[-1].outgoing != self.conv2_sum.base
+                or self.conv2_sum.base.shape[0] != self.external_channels[1]):
+            raise ValueError("The sum must extend the checked Conv2 base in the same scope")
 
 
 def overlaps(first, second):
