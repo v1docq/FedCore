@@ -23,7 +23,7 @@ from fedcore.algorithm.low_rank.cv_execution import _calibration
 from fedcore.algorithm.low_rank.grammar_execution import StructuralInvalid, NumericalFailure, ResourceFailure
 from fedcore.algorithm.low_rank.plans import Violation
 from fedcore.algorithm.pruning.sparse.cv_channels import BLOCK_PATHS, CVResidualConv2, validate_cv_model
-from .contracts import BackendContractError, PTQPlacement, fingerprint
+from .contracts import BackendContractError, DeploymentFiles, PTQPlacement, fingerprint
 from .cv import HeterogeneousWorkflow, validate_workflow
 from .qdq_placement import (LEGACY_SCHEMA, PLACEMENT_SCHEMA, bind_placement_evidence, plan_output_placement,
                             remove_output_pairs, verify_placement_evidence)
@@ -114,6 +114,19 @@ def deployment_size(manifest_path):
     manifest = json.loads(path.read_text(encoding="utf-8"))
     _check_manifest(path, manifest)
     return sum((path.parent / name).stat().st_size for name in manifest["required_files"])
+
+
+def inspect_deployment_files(manifest_path):
+    """Verify mandatory files and measure their actual byte lengths."""
+    path = Path(manifest_path).resolve()
+    data = path.read_bytes()
+    manifest = json.loads(data)
+    _check_manifest(path, manifest)
+    primary = path.parent / manifest["required_files"][0]
+    primary_bytes = primary.stat().st_size
+    return DeploymentFiles(str(path), manifest["backend"], hashlib.sha256(data).hexdigest(),
+                           manifest["model_sha256"], primary_bytes + len(data),
+                           primary_bytes if manifest["backend"] == "onnxruntime" else None)
 
 
 def _check_manifest(path, manifest):
