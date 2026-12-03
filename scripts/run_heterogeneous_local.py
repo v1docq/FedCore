@@ -2,6 +2,7 @@
 import argparse
 import csv
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -20,7 +21,7 @@ from fedcore.experiments.compression_search_cpu_observation import OwnedWindowsT
 
 GIB = 1024**3
 MIB = 1024**2
-GPU_STAGES = {"noise", "pilot", "search", "gpu_timing"}
+GPU_STAGES = {"noise", "pilot", "q_only", "search", "gpu_timing"}
 TIMING_STAGES = {"noise", "cpu_timing", "gpu_timing"}
 
 
@@ -93,18 +94,20 @@ def _resources(path, uuid, counters):
                 gpu=gpu)
 
 
-def preflight(path, uuid, counters, deadline):
+def preflight(path, uuid, counters, deadline, *, samples=30, gpu_utilization_limit_pct=10):
     import psutil
     quiet = []
-    for _ in range(30):
+    for _ in range(samples):
         require_time(deadline)
         cpu = psutil.cpu_percent(interval=.3)
         row = _resources(path, uuid, counters)
         gpu = row["gpu"]
         row["cpu_pct"] = cpu
+        gpu_above_limit = (gpu is not None and gpu_utilization_limit_pct is not None
+                           and gpu["utilization"] > gpu_utilization_limit_pct)
         if (cpu > 25 or row["ram_free"] < 8 * GIB or row["system_free"] < 20 * GIB
-                or row["data_free"] < 100 * GIB or
-                gpu and (gpu["utilization"] > 10 or gpu["free_bytes"] < 12 * GIB or gpu["compute"])):
+                or row["data_free"] < 100 * GIB or gpu_above_limit
+                or gpu and (gpu["free_bytes"] < 12 * GIB or gpu["compute"])):
             quiet.clear()
         else:
             quiet.append(row)
@@ -120,6 +123,7 @@ def _source_files():
         "scripts/run_heterogeneous_local.py", "fedcore/experiments/quantization_pilot_guard.py",
         "fedcore/experiments/compression_search_cpu_observation.py",
         "fedcore/experiments/heterogeneous_local.py", "fedcore/experiments/heterogeneous_local_timing.py",
+        "fedcore/experiments/heterogeneous_qonly_local.py",
         "fedcore/experiments/heterogeneous_data.py", "fedcore/experiments/heterogeneous_runtime.py",
         "fedcore/algorithm/heterogeneous/backend.py", "fedcore/algorithm/heterogeneous/cv.py",
         "fedcore/algorithm/heterogeneous/policy.py", "fedcore/algorithm/heterogeneous/search.py",
@@ -152,7 +156,9 @@ def _run_child(plan_path, out, *, deadline, batch=None, window=None):
 def _observe_child(plan_path, plan, out, counters, *, uuid, deadline, batch, window):
     out.mkdir()
     worker_deadline = deadline - (300. if plan["stage"] in ("pilot", "search") else 5.)
-    before = preflight(out, uuid, counters, worker_deadline)
+    samples = 180 if "admission_plan" in plan else 30
+    before = preflight(out, uuid, counters, worker_deadline, samples=samples,
+                       gpu_utilization_limit_pct=plan.get("gpu_utilization_limit_pct", 10))
     publish(out / "preflight.json", before)
     original_pids = before[-1]["gpu"]["pid_births"] if uuid else {}
     command = [sys.executable, str(Path(__file__).resolve()), "--worker", str(plan_path), "--job", str(out)]
@@ -284,6 +290,9 @@ def worker(args):
     elif stage == "pilot":
         previous = Path(plan["prior_log"]).parent if plan.get("prior_log") else None
         result = run_pilot(cv, out, args.deadline, previous=previous)
+    elif stage == "q_only":
+        from fedcore.experiments.heterogeneous_qonly_local import complete_q_only
+        result = complete_q_only(cv, out, Path(plan["pilot"]), args.deadline)
     else:
         result = run_searches(cv, out, plan["pilot"], args.deadline)
     require_time(args.deadline)
@@ -303,21 +312,34 @@ def launch(args):
         validate_gpu_uuid(args.uuid)
     elif args.uuid is not None:
         raise ValueError("CPU timing uses an explicit CPU-only process")
-    required = {"search": ("pilot",), "cpu_timing": ("pilot", "search"), "gpu_timing": ("pilot", "noise")}
+    if args.ignore_gpu_utilization and args.stage not in GPU_STAGES - TIMING_STAGES:
+        raise ValueError("Ignoring GPU utilization is limited to recovery and search")
+    window_seconds = WINDOWS[args.stage]
+    if args.q_only_seconds is not None:
+        if (args.stage != "q_only" or args.continue_admission_from is not None
+                or not 5 < args.q_only_seconds <= window_seconds):
+            raise ValueError("A shorter window requires a new Q-only admission within the original cap")
+        window_seconds = args.q_only_seconds
+    required = {"q_only": ("pilot",), "search": ("pilot",), "cpu_timing": ("pilot", "search"),
+                "gpu_timing": ("pilot", "noise")}
     if not all(getattr(args, name) for name in ("output", "checkpoint", "data_root", *required.get(args.stage, ()))):
         raise ValueError("Stage inputs or destination are missing")
     root = Path(args.output).resolve()
     if root.drive.upper() != "D:":
         raise ValueError("The local run and intermediate files belong on drive D:")
     start = time.perf_counter()
-    deadline = start + WINDOWS[args.stage]
+    deadline = start + window_seconds
     filenames = {name: str(Path(getattr(args, name)).resolve(strict=True)) if getattr(args, name) else None
                  for name in ("checkpoint", "data_root", "pilot", "search", "noise")}
     if args.stage == "search":
         pilot = json.loads(Path(filenames["pilot"]).read_text(encoding="utf-8"))
         if pilot["status"] != "completed" or not pilot_gate(pilot["rows"])["ready_for_search"]:
             raise ValueError("The local pilot must admit search before the GPU worker is created")
+    elif args.stage == "q_only":
+        from fedcore.experiments.heterogeneous_qonly_local import _prior_context
+        _prior_context(Path(filenames["pilot"]))
     plan = dict(schema="fedcore-heterogeneous-local-v1", stage=args.stage, uuid=args.uuid,
+                gpu_utilization_limit_pct=None if args.ignore_gpu_utilization else 10,
                 source_revision=subprocess.check_output(("git","rev-parse","HEAD"), cwd=ROOT, text=True).strip(),
                 source_files=_source_files(), hard_deadline=deadline, started_at=start, **filenames)
     plan["inputs"] = {name: sha(plan[name]) for name in ("pilot", "search", "noise") if plan[name]}
@@ -343,6 +365,8 @@ def launch(args):
     if args.stage == "cpu_timing":
         plan["selection"] = str(Path(plan["search"]).parent / "selection.json")
         plan["inputs"]["selection"] = sha(plan["selection"])
+    if args.continue_admission_from:
+        deadline = _continue_q_only_admission(plan, Path(args.continue_admission_from))
     _verify_source(plan)
     root.mkdir()
     plan_path = root / "plan.json"
@@ -355,6 +379,34 @@ def launch(args):
         raise
     publish(root / "summary.json", summary)
     print(json.dumps(summary, allow_nan=False))
+
+
+def _continue_q_only_admission(plan, previous):
+    """Keep the original clock when background use prevented starting the worker."""
+    previous = previous.resolve(strict=True)
+    worker = previous / "work"
+    original_path = previous / "plan.json"
+    failure_path = previous / "failure.json"
+    original = json.loads(original_path.read_text(encoding="utf-8"))
+    failure = json.loads(failure_path.read_text(encoding="utf-8"))
+    samples = (worker / "preflight.jsonl").read_text(encoding="utf-8").splitlines()
+    if (plan["stage"] != "q_only" or original["stage"] != "q_only" or original.get("admission_plan")
+            or any(original[key] != plan[key] for key in ("uuid", "checkpoint", "pilot", "data_root"))
+            or original["inputs"]["pilot"] != plan["inputs"]["pilot"]
+            or failure["reason"] != "Local window did not get three consecutive quiet resource samples"
+            or len(samples) != 30 or any(json.loads(row)["quiet_count"] >= 3 for row in samples)
+            or any((worker / name).exists() for name in ("worker.log", "runtime.json", "supervisor.json"))
+            or not math.isclose(original["hard_deadline"] - original["started_at"], WINDOWS["q_only"])
+            or plan["started_at"] < original["started_at"]):
+        raise ValueError("Only a stopped Q-only admission with zero worker activity can continue")
+    deadline = original["hard_deadline"]
+    require_time(deadline, reserve=30.)
+    plan.update(hard_deadline=deadline, started_at=original["started_at"])
+    for key, path in (("admission_plan", original_path), ("admission_failure", failure_path),
+                      ("admission_samples", worker / "preflight.jsonl")):
+        plan[key] = str(path)
+        plan["inputs"][key] = sha(path)
+    return deadline
 
 
 def _run_stage(stage, plan_path, root, deadline):
@@ -381,6 +433,10 @@ def main():
     for name in ("uuid", "output", "checkpoint", "data-root", "pilot", "search", "noise", "job"):
         parser.add_argument("--" + name)
     parser.add_argument("--resume-pilot-from")
+    parser.add_argument("--continue-admission-from")
+    parser.add_argument("--ignore-gpu-utilization", action="store_true",
+                        help="Remove the GPU utilization cap for recovery and search admission")
+    parser.add_argument("--q-only-seconds", type=int, help="Shorter bound for a new Q-only window")
     for name in ("batch", "window"):
         parser.add_argument("--" + name, type=int)
     parser.add_argument("--deadline", type=float)
