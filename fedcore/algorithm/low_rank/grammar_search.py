@@ -22,6 +22,7 @@ from .compression_grammar import (CompressionGenotype, GrammarSpace, MutationKin
 from .grammar_execution import (CallbackFailure, NumericalFailure, ResourceFailure,
     StructuralInvalid)
 from .plans import ValidationFailure, Violation
+from .search_selection import SearchObjectives, SurvivorSelection, age2_truncation, survivor_indices
 
 
 def _finite(value):
@@ -58,6 +59,11 @@ class GrammarFitness:
     quality: float
     cost: float
     quality_accepted: bool = True
+    extra: tuple[float, ...] = ()
+
+    @property
+    def values(self):
+        return (self.quality, self.cost, *self.extra)
 
 
 @dataclass(frozen=True)
@@ -181,7 +187,8 @@ def graph_genotype(graph, space, *, adapter=G3_GRAMMAR_ADAPTER):
 def run_grammar_search(space, config, evaluate, *, fitness_context, initial_genotypes=None,
                        absolute_deadline=None, trace_callback=None, phase_callback=None,
                        grammar_adapter=G3_GRAMMAR_ADAPTER, strict_deadline=False,
-                       charge_before_compile=False):
+                       charge_before_compile=False, objectives=None,
+                       survivor_selection=SurvivorSelection.LEGACY):
     """Run actual FedcoreEvoOptimizer with grammar mutation and crossover.
 
     ``evaluate(CheckedWorkflow)`` returns GrammarFitness or an explicit failure.
@@ -215,6 +222,13 @@ def run_grammar_search(space, config, evaluate, *, fitness_context, initial_geno
         raise ValueError("trace_callback must be callable or None")
     if phase_callback is not None and not callable(phase_callback):
         raise ValueError("phase_callback must be callable or None")
+    if objectives is not None and type(objectives) is not SearchObjectives:
+        raise ValueError("Pass a frozen, typed SearchObjectives profile")
+    if type(survivor_selection) is not SurvivorSelection:
+        raise ValueError("Pass an explicit SurvivorSelection mode")
+    directions = objectives.directions if objectives is not None else (False, False)
+    if directions[:2] != (False, False):
+        raise ValueError("Heldout loss and deployment cost are minimization objectives")
     from golem.core.adapter import IdentityAdapter
     from golem.core.optimisers.genetic.gp_params import GPAlgorithmParameters
     from golem.core.optimisers.genetic.operators.crossover import CrossoverTypesEnum
@@ -400,14 +414,18 @@ def run_grammar_search(space, config, evaluate, *, fitness_context, initial_geno
                         workflow = adapter.compile(genotype, space)
                     if not isinstance(workflow, ValidationFailure):
                         compiled_fingerprints[identity] = workflow.fingerprint
-                observation = (StructuralInvalid(workflow.violations)
-                               if isinstance(workflow, ValidationFailure) else evaluate(workflow))
+                if isinstance(workflow, ValidationFailure):
+                    observation = StructuralInvalid(workflow.violations)
+                else:
+                    with phase("candidate_evaluation"):
+                        observation = evaluate(workflow)
             except Exception as error:
                 observation = CallbackFailure(type(error).__name__, str(error))
             if type(observation) is GrammarFitness:
-                if (any(not _finite(value) for value in (observation.quality, observation.cost))
+                if (type(observation.extra) is not tuple or len(observation.extra) != len(directions) - 2
+                        or any(not _finite(value) for value in observation.values)
                         or type(observation.quality_accepted) is not bool):
-                    observation = NumericalFailure("NonfiniteFitness", "The heldout quality and cost must be finite")
+                    observation = NumericalFailure("NonfiniteFitness", "The complete objective vector must be finite")
             elif type(observation) not in (StructuralInvalid, NumericalFailure, ResourceFailure, CallbackFailure):
                 observation = CallbackFailure("InvalidEvaluationResult", "Return GrammarFitness or a typed execution failure")
             observations[identity] = observation
@@ -419,7 +437,7 @@ def run_grammar_search(space, config, evaluate, *, fitness_context, initial_geno
                 canonical_solution_id=solution_id, attempt_id=attempt,
                 genotype=adapter.payload(genotype), outcome=type(observation).__name__,
                 quality_accepted=observation.quality_accepted if type(observation) is GrammarFitness else None,
-                fitness=[observation.quality, observation.cost] if type(observation) is GrammarFitness else None,
+                fitness=list(observation.values) if type(observation) is GrammarFitness else None,
                 failure=None if type(observation) is GrammarFitness else str(observation),
                 failure_details=None if type(observation) is GrammarFitness else asdict(observation),
                 charged_evaluations=attempt, started_at=evaluation_started, ended_at=evaluation_ended,
@@ -442,6 +460,12 @@ def run_grammar_search(space, config, evaluate, *, fitness_context, initial_geno
         with phase("objective_component", component=component):
             return _observed(graph, component)
 
+    def objective_component(index, name, maximize):
+        def metric(graph):
+            value = observed(graph, name).values[index]
+            return -value if maximize else value
+        return metric
+
     initial = tuple(adapter.generate(space, seed=config.seed + i) for i in range(config.population_size)) if initial_genotypes is None else tuple(initial_genotypes)
     if not initial or any(isinstance(adapter.normalize(item, space), ValidationFailure) for item in initial):
         return {"status": "structurally_invalid", "charged_evaluations": 0, "trace": []}
@@ -458,8 +482,13 @@ def run_grammar_search(space, config, evaluate, *, fitness_context, initial_geno
             number, = budget.reserve_proposals(1, operator_started)
             graphs.append(proposal(adapter.normalize(item, space), "initial", [], number,
                                    operator_started=operator_started))
-        objective = Objective({"heldout_quality": lambda graph: observed(graph, "quality").quality},
-                              {"actual_cost": lambda graph: observed(graph, "cost").cost}, is_multi_objective=True)
+        if objectives is None:
+            objective = Objective({"heldout_quality": lambda graph: observed(graph, "quality").quality},
+                                  {"actual_cost": lambda graph: observed(graph, "cost").cost}, is_multi_objective=True)
+        else:
+            metrics = {item.name: objective_component(index, item.name, item.maximize)
+                       for index, item in enumerate(objectives.objectives)}
+            objective = Objective(metrics, is_multi_objective=True)
         parameters = GPAlgorithmParameters(multi_objective=True, pop_size=config.population_size,
             max_pop_size=config.population_size, mutation_types=[mutate], mutation_prob=1.0,
             crossover_types=[CrossoverTypesEnum.none] if config.mutation_only else [cross],
@@ -482,11 +511,43 @@ def run_grammar_search(space, config, evaluate, *, fitness_context, initial_geno
             available_node_types=["compression_genotype"])
         optimizer = FedcoreEvoOptimizer(objective, graphs, requirements, generation, parameters,
             compression_grammar_profile=True)
+        if phase_callback is not None and hasattr(optimizer, "reproducer"):
+            select_parents = optimizer.reproducer.selection
+            inherit = optimizer.inheritance
+
+            def timed_parent_selection(*args, **kwargs):
+                with phase("parent_selection", selection="SPEA2"):
+                    return select_parents(*args, **kwargs)
+
+            def timed_legacy_inheritance(*args, **kwargs):
+                with phase("survivor_selection", selection=SurvivorSelection.LEGACY.value,
+                           survivor_update=SurvivorSelection.LEGACY.update):
+                    return inherit(*args, **kwargs)
+
+            optimizer.reproducer.selection = timed_parent_selection
+            optimizer.inheritance = timed_legacy_inheritance
+        if survivor_selection is not SurvivorSelection.LEGACY:
+            age2 = age2_truncation() if survivor_selection is SurvivorSelection.AGE2_GEOMETRY else None
+
+            def select_survivors(parents, offspring):
+                with phase("survivor_selection", selection=survivor_selection.value):
+                    population = {individual.uid: individual for individual in (*parents, *offspring)
+                                  if individual.fitness.valid}
+                    ordered = sorted(population.values(),
+                                     key=lambda individual: _solution_id(decode(individual.graph), adapter))
+                    indices, method = survivor_indices((item.fitness.values for item in ordered),
+                                                       parameters.pop_size, survivor_selection, age2=age2)
+                emit("survivors_selected", selection=survivor_selection.value,
+                     method=method, pool_size=len(ordered), size=len(indices))
+                return [ordered[index] for index in indices]
+
+            optimizer.inheritance = select_survivors
         original_stop = optimizer.stop_optimization
         optimizer.stop_optimization = lambda: exhausted() or original_stop()
         optimizer.set_iteration_callback(lambda population, *args: emit("population",
             size=len(population), generation=optimizer.current_generation_num,
-            selection="SPEA2", engine="FedcoreEvoOptimizer"))
+            selection=survivor_selection.value, survivor_update=survivor_selection.update,
+            engine="FedcoreEvoOptimizer"))
         with phase("optimizer_call"):
             best = [decode(graph) for graph in optimizer.optimise(objective)]
     except _ContextInvalidStop:
@@ -528,12 +589,13 @@ def run_grammar_search(space, config, evaluate, *, fitness_context, initial_geno
     # This is a reporting archive of observed finite fitness, including when a
     # budget interrupts GOLEM mid-generation. It is not another search loop.
     def front(rows):
-        indices = nondominated_indices(((obs.quality, obs.cost) for _, obs in rows), maximize=(False, False))
+        indices = nondominated_indices((obs.values for _, obs in rows), maximize=directions)
         return [rows[index] for index in indices]
 
     def archive_rows(rows):
         return [{**identity_metadata(identity), "quality": observation.quality,
                  "cost": observation.cost, "quality_accepted": observation.quality_accepted,
+                 **({"objectives": list(observation.values)} if objectives is not None else {}),
                  "genotype": adapter.payload(measured_genotypes[identity])}
                 for identity, observation in rows]
 
@@ -562,6 +624,9 @@ def run_grammar_search(space, config, evaluate, *, fitness_context, initial_geno
         best, archive, report_archive = [], [], []
         trace[-1].update(status=status,stop_reason=stop_reason,failure_details=asdict(context_failure))
     return {"status": status, "reason": reason, "engine": "FedcoreEvoOptimizer",
+        "parent_selection": "SPEA2", "survivor_selection": survivor_selection.value,
+        "survivor_update": survivor_selection.update,
+        "objective_profile": objectives.describe() if objectives is not None else None,
         "domain": adapter.domain, "fitness_context": fitness_context,
         "best_genotypes": best, "charged_evaluations": budget.attempts, "trace": trace,
         "created_proposals": budget.proposals, "cache_hits": cache_hits,
