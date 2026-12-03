@@ -20,7 +20,7 @@ from fedcore.experiments.compression_search_cpu_observation import OwnedWindowsT
 
 GIB = 1024**3
 MIB = 1024**2
-GPU_STAGES = {"noise", "pilot", "search", "gpu_timing"}
+GPU_STAGES = {"noise", "pilot", "q_only", "search", "gpu_timing"}
 TIMING_STAGES = {"noise", "cpu_timing", "gpu_timing"}
 
 
@@ -120,6 +120,7 @@ def _source_files():
         "scripts/run_heterogeneous_local.py", "fedcore/experiments/quantization_pilot_guard.py",
         "fedcore/experiments/compression_search_cpu_observation.py",
         "fedcore/experiments/heterogeneous_local.py", "fedcore/experiments/heterogeneous_local_timing.py",
+        "fedcore/experiments/heterogeneous_qonly_local.py",
         "fedcore/experiments/heterogeneous_data.py", "fedcore/experiments/heterogeneous_runtime.py",
         "fedcore/algorithm/heterogeneous/backend.py", "fedcore/algorithm/heterogeneous/cv.py",
         "fedcore/algorithm/heterogeneous/policy.py", "fedcore/algorithm/heterogeneous/search.py",
@@ -284,6 +285,9 @@ def worker(args):
     elif stage == "pilot":
         previous = Path(plan["prior_log"]).parent if plan.get("prior_log") else None
         result = run_pilot(cv, out, args.deadline, previous=previous)
+    elif stage == "q_only":
+        from fedcore.experiments.heterogeneous_qonly_local import complete_q_only
+        result = complete_q_only(cv, out, Path(plan["pilot"]), args.deadline)
     else:
         result = run_searches(cv, out, plan["pilot"], args.deadline)
     require_time(args.deadline)
@@ -303,7 +307,8 @@ def launch(args):
         validate_gpu_uuid(args.uuid)
     elif args.uuid is not None:
         raise ValueError("CPU timing uses an explicit CPU-only process")
-    required = {"search": ("pilot",), "cpu_timing": ("pilot", "search"), "gpu_timing": ("pilot", "noise")}
+    required = {"q_only": ("pilot",), "search": ("pilot",), "cpu_timing": ("pilot", "search"),
+                "gpu_timing": ("pilot", "noise")}
     if not all(getattr(args, name) for name in ("output", "checkpoint", "data_root", *required.get(args.stage, ()))):
         raise ValueError("Stage inputs or destination are missing")
     root = Path(args.output).resolve()
@@ -317,6 +322,9 @@ def launch(args):
         pilot = json.loads(Path(filenames["pilot"]).read_text(encoding="utf-8"))
         if pilot["status"] != "completed" or not pilot_gate(pilot["rows"])["ready_for_search"]:
             raise ValueError("The local pilot must admit search before the GPU worker is created")
+    elif args.stage == "q_only":
+        from fedcore.experiments.heterogeneous_qonly_local import _prior_context
+        _prior_context(Path(filenames["pilot"]))
     plan = dict(schema="fedcore-heterogeneous-local-v1", stage=args.stage, uuid=args.uuid,
                 source_revision=subprocess.check_output(("git","rev-parse","HEAD"), cwd=ROOT, text=True).strip(),
                 source_files=_source_files(), hard_deadline=deadline, started_at=start, **filenames)
