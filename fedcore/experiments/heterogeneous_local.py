@@ -24,6 +24,8 @@ PILOT_SEQUENCE = (("S0", "dense_recovery"), *((name, name) for name in RECIPES),
                   ("dense_repeat", "dense_recovery"), ("hybrid_repeat", "uniform_P_SVD_Q"))
 ORDERS = ((101, ("E0", "E1", "E2")), (211, ("E2", "E1", "E0")))
 WINDOWS = dict(noise=2700, pilot=5400, q_only=1200, search=21600, cpu_timing=1800, gpu_timing=1800)
+WINDOWS.update(pareto_search_exact=3600, pareto_search_survival=21600,
+               pareto_search_h1=14400, pareto_search_h2=21600)
 
 
 def sha(path):
@@ -436,14 +438,14 @@ def run_searches(cv, output, pilot_path, deadline):
     return summary
 
 
-def report_sealed(cv, seal, deadline):
+def report_sealed(cv, seal, deadline, *, max_finalists=8):
     import torch
     from fedcore.algorithm.heterogeneous.backend import load_deployment
     from .heterogeneous_runtime import evaluate_loaded
 
     finalists = json.loads(Path(seal).read_text(encoding="utf-8"))
-    if not 1 <= len(finalists) <= 8:
-        raise ValueError("The fixed panel reports at most eight frozen deployment packages")
+    if type(max_finalists) is not int or not 1 <= len(finalists) <= max_finalists:
+        raise ValueError(f"The fixed panel reports at most {max_finalists} frozen deployment packages")
     results, evaluated = {}, {}
 
     def batches():
