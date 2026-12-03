@@ -38,21 +38,24 @@ def _window(config, index, metrics):
     return dict(admission=admission, profile=profile, metrics=metrics, completed=True)
 
 
-def test_timing_keeps_separate_samples_and_exact_call_charges(tmp_path, monkeypatch):
+@pytest.mark.parametrize("batch128_calls", [50, 4])
+def test_timing_keeps_separate_samples_and_exact_call_charges(tmp_path, monkeypatch, batch128_calls):
     monkeypatch.setattr(timing, "require_time", lambda deadline: None)
     clock = Clock()
     groups = {"dense": (Session(clock, {1: 2_000_000, 128: 4_000_000}),) * 2,
               "hybrid": (Session(clock, {1: 1_000_000, 128: 2_000_000}),) * 2}
     metrics = timing.measure_window(groups, {1: {"images": 1}, 128: {"images": 128}}, tmp_path,
-                                    deadline=1, clock_ns=clock)
+                                    deadline=1, clock_ns=clock, batch128_calls=batch128_calls)
     charges = _jsonl(tmp_path / "charges.jsonl")
     assert sum(row["calls"] for row in charges if row["phase"] == "warmup") == 400
-    assert sum(row["calls"] for row in charges if row["phase"] != "warmup") == 9120
+    assert sum(row["calls"] for row in charges if row["phase"] != "warmup") == 152 * (10 + batch128_calls)
     assert len(_jsonl(tmp_path / "pairs.jsonl")) == 152
     requests, blocks = metrics["p95_b1_ms"]["samples"], metrics["throughput_b128"]["samples"]
     assert requests == {"dense": [2.] * 200, "hybrid": [1.] * 200}
-    assert blocks["hybrid"] == [dict(calls=50, batch_size=128, seconds=.1, samples_per_second=64000.)] * 20
-    config = dict(input_sha256="input", packages={"dense": "D", "hybrid": "H"}, protocol=timing.protocol())
+    assert blocks["hybrid"] == [dict(calls=batch128_calls, batch_size=128, seconds=.002 * batch128_calls,
+                                     samples_per_second=64000.)] * 20
+    config = dict(input_sha256="input", packages={"dense": "D", "hybrid": "H"},
+                  protocol=timing.protocol(batch128_calls=batch128_calls))
     windows = [_window(config, 1, metrics), _window(config, 2, deepcopy(metrics))]
     receipt = timing.combine_windows(windows[::-1], config=config)
     assert receipt["metrics"]["p95_b1_ms"]["arms"]["dense"] == dict(p50=2., p95=2., calls=400)
@@ -87,6 +90,11 @@ def test_profile_identity_input_and_package_evidence_are_required():
     wrong["admission"]["packages"]["hybrid"] = "substitute"
     with pytest.raises(ValueError, match="frozen hardware"):
         timing.combine_windows([first, wrong], config=config)
+    short = {**config, "protocol": timing.protocol(batch128_calls=4)}
+    with pytest.raises(ValueError, match="frozen hardware"):
+        timing.combine_windows([first, _window(short, 2, {})], config=config)
+    with pytest.raises(ValueError, match="supported runtime"):
+        timing.combine_windows([], config={**short, "gpu_uuid": "cuda"})
 
 
 def test_a_failed_metric_keeps_raw_values_but_cannot_be_an_objective():

@@ -69,7 +69,7 @@ def _admitted_package(pilot, name, receipt_roots):
 
 
 def _run(args):
-    from fedcore.experiments.heterogeneous_ort_timing import MODES, combine_windows, protocol
+    from fedcore.experiments.heterogeneous_ort_timing import CALLS_PER_SIDE, MODES, combine_windows, protocol
 
     if not math.isfinite(args.seconds) or not 0 < args.seconds <= 2700:
         raise ValueError("One timing profile requires a positive deadline of at most 2700 seconds")
@@ -77,6 +77,8 @@ def _run(args):
         from fedcore.experiments.heterogeneous_device import validate_gpu_uuid
 
         validate_gpu_uuid(args.gpu_uuid)
+        if args.batch128_calls != CALLS_PER_SIDE[128]:
+            raise ValueError("The short block profile applies to ORT CPU only")
     deadline = time.perf_counter() + args.seconds
     inputs = args.inputs.resolve(strict=True)
     pilot, pilot_sha = _read_receipt(args.pilot)
@@ -86,7 +88,8 @@ def _run(args):
         raise ValueError("Expected distinct frozen Dense and hybrid packages")
     config = dict(schema="heterogeneous_ort_timing_job_v1", input_path=str(inputs), input_sha256=sha(inputs),
                   gpu_uuid=args.gpu_uuid, packages={arm: asdict(package) for arm, package in frozen.items()},
-                  pilot_sha256=pilot_sha, deadline_seconds=args.seconds, protocol=protocol())
+                  pilot_sha256=pilot_sha, deadline_seconds=args.seconds,
+                  protocol=protocol(batch128_calls=args.batch128_calls))
     output = args.output.resolve()
     output.mkdir()
     config_path = output / "config.json"
@@ -189,6 +192,8 @@ def main(argv=None):
     run.add_argument("--output", type=Path, required=True, help="New evidence directory")
     run.add_argument("--seconds", type=float, required=True, help="External total deadline in seconds")
     run.add_argument("--gpu-uuid", help="Optional explicitly bound RTX 4080 UUID for the CUDA profile")
+    run.add_argument("--batch128-calls", type=int, choices=(4, 50), default=50,
+                     help="Calls per side at batch 128 (the short block is for CPU only)")
     run.add_argument("--receipt-root", action="append", type=Path, default=[],
                      help="Original pilot root for copied packages; repeat for each prior split")
     run.set_defaults(action=_run)
