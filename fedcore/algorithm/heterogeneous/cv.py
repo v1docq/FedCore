@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 import random
+import torch
 from fedcore.algorithm.low_rank.artifacts import ArtifactStoreError, StatisticsStore
 from fedcore.algorithm.low_rank.compression_graph import RuntimeOptions
 from fedcore.algorithm.low_rank.cv_grammar import (
@@ -338,7 +339,8 @@ def _execute_float(model, calibration, workflow, transaction=None):
         manager = CheckpointManager(None)
         checkpoint = manager.serialize_to_bytes(result.model)
         if workflow.conv2_correction is not None:
-            restored = manager.deserialize_from_bytes(checkpoint, device="cpu")
+            with torch.random.fork_rng(devices=[]):
+                restored = manager.deserialize_from_bytes(checkpoint, device="cpu")
             if (restored.representation_config() != result.model.representation_config()
                     or inventory_fingerprint(capture_inventory(restored)) != inventory_fingerprint(result.inventory)):
                 return NumericalFailure("Conv2CheckpointMismatch", "The correction did not survive independent restoration")

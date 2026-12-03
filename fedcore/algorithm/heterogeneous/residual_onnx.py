@@ -6,11 +6,12 @@ from fedcore.algorithm.pruning.sparse.cv_channels import BLOCK_OUTPUTS, BLOCK_PA
 
 
 def verify_residual_onnx(graph, representation, selected):
-    if type(representation) is not dict:
-        raise BackendContractError("ResidualTopology", "Deployment representation must be a mapping")
+    if type(representation) is not dict or type(representation.get("version")) is not int:
+        raise BackendContractError("ResidualTopology", "Deployment needs an integer versioned representation")
     correction = representation.get("conv2_correction")
-    if "conv2_correction" not in representation and representation.get("version") != 2:
-        if any(".conv2.correction." in weight.name for weight in graph.graph.initializer):
+    if "conv2_correction" not in representation and representation.get("version") == 1:
+        if any(any(fragment in weight.name for fragment in (".conv2.base.", ".conv2.correction."))
+               for weight in graph.graph.initializer):
             raise BackendContractError("ResidualTopology", "Conv2 correction weights require a versioned declaration")
         return
     from onnx import TensorProto
@@ -78,19 +79,19 @@ def verify_residual_onnx(graph, representation, selected):
         second = conv(prefix + branch + ".1", (width, rank, 1, 1))
         if upstream(second.input[0]) != first.output[0]:
             reject("Both branches must execute their two factors in series")
-        inputs.append(upstream(first.input[0]))
+        inputs.append(first.input[0])
         outputs.append(second.output[0])
     if inputs[0] != inputs[1]:
         reject("Both residual branches must consume the same activation")
     conv1 = named_conv(region + ".conv1")
-    activation = producers.get(inputs[0])
+    activation = producers.get(upstream(inputs[0]))
     if activation is None or activation.op_type != "Relu" or upstream(activation.input[0]) != conv1.output[0]:
         reject("The shared activation must follow the first convolution of the corrected block")
     original_input = upstream(conv1.input[0])
     skip = original_input
     if BLOCK_STRIDES[index] != 1:
         downsample = named_conv(region + ".downsample.0")
-        if downsample.input[0] != original_input:
+        if upstream(downsample.input[0]) != original_input:
             reject("The block projection must consume the original block input")
         skip = downsample.output[0]
     sums = [node for node in nodes if node.op_type == "Add" and len(node.input) == 2
@@ -98,8 +99,8 @@ def verify_residual_onnx(graph, representation, selected):
     if len(sums) != 1:
         reject("The two factor outputs must feed an explicit FP32 Add")
     bns = [node for node in nodes if node.op_type == "BatchNormalization" and node.input[0] == sums[0].output[0]]
-    joins = [node for node in nodes if node.op_type == "Add" and bns
-             and set(node.input) == {bns[0].output[0], skip}]
+    joins = [node for node in nodes if node.op_type == "Add" and len(node.input) == 2 and bns
+             and bns[0].output[0] in node.input and {upstream(value) for value in node.input} == {bns[0].output[0], skip}]
     relus = [node for node in nodes if node.op_type == "Relu" and joins and node.input[0] == joins[0].output[0]]
     if len(bns) != 1 or len(joins) != 1 or len(relus) != 1:
         reject("One BatchNorm must follow the correction sum, before the original block residual")

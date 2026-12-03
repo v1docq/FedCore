@@ -28,12 +28,12 @@ def inputs():
         return CifarResNet18().eval(), torch.randn(2, 3, 32, 32)
 
 
-def workflows(model, calibration, *recipes):
-    space = prepare_space(model, calibration, alternatives={"layer1.0": recipes})
+def workflows(model, calibration, *recipes, region="layer1.0"):
+    space = prepare_space(model, calibration, alternatives={region: recipes})
     assert not isinstance(space, ValidationFailure), space
     result = []
     for recipe in recipes:
-        genotype = HeterogeneousGenotype((HeterogeneousGene("layer1.0", recipe),))
+        genotype = HeterogeneousGenotype((HeterogeneousGene(region, recipe),))
         assert genotype_from_payload(genotype_payload(genotype), space) == genotype
         result.append(compile_genotype(genotype, space))
     return result
@@ -43,7 +43,9 @@ def test_correction_reduces_initial_residual_and_zero_recovers_base(inputs):
     model, calibration = inputs
     basic, split_workflow = workflows(model, calibration, BlockRecipe(rank=8),
                                       BlockRecipe(rank=8, correction_rank=4))
+    rng = torch.random.get_rng_state()
     split = execute_float_workflow(model, calibration, split_workflow)
+    assert torch.equal(torch.random.get_rng_state(), rng)
     base = execute_float_workflow(model, calibration, basic)
     assert isinstance(split, CVWorkflowSuccess), split
     assert isinstance(base, CVWorkflowSuccess), base
@@ -75,12 +77,12 @@ def test_correction_rejects_mixed_coordinates_and_excess_rank(inputs):
     assert isinstance(failure, ValidationFailure) and failure.violations[0].code == "CorrectionScope"
 
 
-@pytest.mark.parametrize("ptq", [False, True])
-def test_onnx_correction_round_trip_proves_fan_out_and_float_add(inputs, tmp_path, ptq):
+@pytest.mark.parametrize(("ptq", "region"), [(False, "layer1.0"), (True, "layer1.0"), (True, "layer2.0")])
+def test_onnx_correction_round_trip_proves_fan_out_and_float_add(inputs, tmp_path, ptq, region):
     onnx = pytest.importorskip("onnx")
     pytest.importorskip("onnxruntime")
     model, calibration = inputs
-    workflow, = workflows(model, calibration, BlockRecipe(rank=8, correction_rank=4, ptq=ptq))
+    workflow, = workflows(model, calibration, BlockRecipe(rank=8, correction_rank=4, ptq=ptq), region=region)
     result = execute_float_workflow(model, calibration, workflow)
     artifact = export_onnx_qdq(result.model, calibration, workflow, tmp_path / "deploy",
                                spec=BackendSpec(max_batch_size=2, opt_batch_size=2))
@@ -88,6 +90,10 @@ def test_onnx_correction_round_trip_proves_fan_out_and_float_add(inputs, tmp_pat
     loaded = load_deployment(artifact.manifest_path)
     assert np.isfinite(loaded(calibration.numpy())).all() and len(artifact.evidence["selected_conv_paths"]) == (3 if ptq else 0)
     graph = onnx.load(artifact.model_path)
+    legacy = {key: value for key, value in artifact.evidence["representation"].items() if key != "conv2_correction"}
+    legacy["version"] = 1
+    with pytest.raises(BackendContractError, match="versioned declaration"):
+        verify_residual_onnx(graph, legacy, artifact.evidence["selected_conv_nodes"])
     mutated = copy.deepcopy(graph)
     additive = next(node for node in mutated.graph.node if node.op_type == "Add" and "/conv2/" in node.name)
     additive.input[1] = additive.input[0]
