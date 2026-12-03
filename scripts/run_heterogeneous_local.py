@@ -2,6 +2,7 @@
 import argparse
 import csv
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -93,10 +94,10 @@ def _resources(path, uuid, counters):
                 gpu=gpu)
 
 
-def preflight(path, uuid, counters, deadline):
+def preflight(path, uuid, counters, deadline, *, samples=30):
     import psutil
     quiet = []
-    for _ in range(30):
+    for _ in range(samples):
         require_time(deadline)
         cpu = psutil.cpu_percent(interval=.3)
         row = _resources(path, uuid, counters)
@@ -153,7 +154,8 @@ def _run_child(plan_path, out, *, deadline, batch=None, window=None):
 def _observe_child(plan_path, plan, out, counters, *, uuid, deadline, batch, window):
     out.mkdir()
     worker_deadline = deadline - (300. if plan["stage"] in ("pilot", "search") else 5.)
-    before = preflight(out, uuid, counters, worker_deadline)
+    samples = 180 if "admission_plan" in plan else 30
+    before = preflight(out, uuid, counters, worker_deadline, samples=samples)
     publish(out / "preflight.json", before)
     original_pids = before[-1]["gpu"]["pid_births"] if uuid else {}
     command = [sys.executable, str(Path(__file__).resolve()), "--worker", str(plan_path), "--job", str(out)]
@@ -351,6 +353,8 @@ def launch(args):
     if args.stage == "cpu_timing":
         plan["selection"] = str(Path(plan["search"]).parent / "selection.json")
         plan["inputs"]["selection"] = sha(plan["selection"])
+    if args.continue_admission_from:
+        deadline = _continue_q_only_admission(plan, Path(args.continue_admission_from))
     _verify_source(plan)
     root.mkdir()
     plan_path = root / "plan.json"
@@ -363,6 +367,34 @@ def launch(args):
         raise
     publish(root / "summary.json", summary)
     print(json.dumps(summary, allow_nan=False))
+
+
+def _continue_q_only_admission(plan, previous):
+    """Keep the original clock when background use prevented starting the worker."""
+    previous = previous.resolve(strict=True)
+    worker = previous / "work"
+    original_path = previous / "plan.json"
+    failure_path = previous / "failure.json"
+    original = json.loads(original_path.read_text(encoding="utf-8"))
+    failure = json.loads(failure_path.read_text(encoding="utf-8"))
+    samples = (worker / "preflight.jsonl").read_text(encoding="utf-8").splitlines()
+    if (plan["stage"] != "q_only" or original["stage"] != "q_only" or original.get("admission_plan")
+            or any(original[key] != plan[key] for key in ("uuid", "checkpoint", "pilot", "data_root"))
+            or original["inputs"]["pilot"] != plan["inputs"]["pilot"]
+            or failure["reason"] != "Local window did not get three consecutive quiet resource samples"
+            or len(samples) != 30 or any(json.loads(row)["quiet_count"] >= 3 for row in samples)
+            or any((worker / name).exists() for name in ("worker.log", "runtime.json", "supervisor.json"))
+            or not math.isclose(original["hard_deadline"] - original["started_at"], WINDOWS["q_only"])
+            or plan["started_at"] < original["started_at"]):
+        raise ValueError("Only a stopped Q-only admission with zero worker activity can continue")
+    deadline = original["hard_deadline"]
+    require_time(deadline, reserve=30.)
+    plan.update(hard_deadline=deadline, started_at=original["started_at"])
+    for key, path in (("admission_plan", original_path), ("admission_failure", failure_path),
+                      ("admission_samples", worker / "preflight.jsonl")):
+        plan[key] = str(path)
+        plan["inputs"][key] = sha(path)
+    return deadline
 
 
 def _run_stage(stage, plan_path, root, deadline):
@@ -389,6 +421,7 @@ def main():
     for name in ("uuid", "output", "checkpoint", "data-root", "pilot", "search", "noise", "job"):
         parser.add_argument("--" + name)
     parser.add_argument("--resume-pilot-from")
+    parser.add_argument("--continue-admission-from")
     for name in ("batch", "window"):
         parser.add_argument("--" + name, type=int)
     parser.add_argument("--deadline", type=float)
