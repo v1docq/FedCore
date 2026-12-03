@@ -124,7 +124,13 @@ def _run(args):
                 raise ValueError("The timing receipt belongs to a different window")
             metrics = {metric: _read(directory / f"batch-{batch}.json") for batch, metric in MODES.items()
                        if (directory / f"batch-{batch}.json").exists()}
-            windows.append(dict(admission=admission, profile=profile, metrics=metrics))
+            final_path = directory / "window.json"
+            completed = statuses[window] == "completed" and final_path.is_file()
+            if completed:
+                completed = _read(final_path) == dict(profile_id=profile["id"], pid=admission["pid"], metrics=metrics)
+            if not completed and statuses[window] == "completed":
+                statuses[window] = "completion_receipt_missing_or_changed"
+            windows.append(dict(admission=admission, profile=profile, metrics=metrics, completed=completed))
     result = dict(schema="heterogeneous_ort_timing_v1", packages=config["packages"],
                   pilot_sha256=config["pilot_sha256"], config_sha256=sha(config_path), windows=statuses,
                   window_failures=failures, raw_logs=raw_logs,

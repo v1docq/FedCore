@@ -35,7 +35,7 @@ def _window(config, index, metrics):
     profile["id"] = fingerprint(profile)
     admission = dict(window=index, worker_id=f"worker-{index}", config_id=fingerprint(config),
                      profile_id=profile["id"], packages=config["packages"])
-    return dict(admission=admission, profile=profile, metrics=metrics)
+    return dict(admission=admission, profile=profile, metrics=metrics, completed=True)
 
 
 def test_timing_keeps_separate_samples_and_exact_call_charges(tmp_path, monkeypatch):
@@ -57,6 +57,11 @@ def test_timing_keeps_separate_samples_and_exact_call_charges(tmp_path, monkeypa
     receipt = timing.combine_windows(windows[::-1], config=config)
     assert receipt["metrics"]["p95_b1_ms"]["arms"]["dense"] == dict(p50=2., p95=2., calls=400)
     assert receipt["metrics"]["throughput_b128"]["status"] == "accepted"
+    windows[1]["completed"] = False
+    stopped = timing.combine_windows(windows, config=config)["metrics"]
+    assert stopped["p95_b1_ms"]["status"] == "unavailable"
+    assert stopped["p95_b1_ms"]["arms"]["dense"]["calls"] == 400
+    windows[1]["completed"] = True
     windows[1]["metrics"]["p95_b1_ms"]["aa_final_anchor"]["hybrid"] *= 1.2
     rejected = timing.combine_windows(windows, config=config)["metrics"]
     assert rejected["p95_b1_ms"]["reasons"] == ["window_repeatability_failed"]
