@@ -273,7 +273,7 @@ def combine_windows(windows, *, config):
                 or row_profile["input_sha256"] != config["input_sha256"] or row_profile["protocol"] != config["protocol"]):
             raise ValueError("The timing windows do not share the frozen hardware, inputs and packages")
     output = {}
-    complete = indices == [1, 2]
+    complete = indices == [1, 2] and all(row.get("completed") is True for row in ordered)
     for batch, metric in MODES.items():
         observations = [row["metrics"][metric] for row in ordered if metric in row["metrics"]]
         started = [row for row in observations if row["initial_aa_passed"]]
