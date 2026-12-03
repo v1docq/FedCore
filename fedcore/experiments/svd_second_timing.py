@@ -182,14 +182,11 @@ def timing_worker(job):
                     end.synchronize()
                     raw_events.append(begin.elapsed_time(end))
             for _ in range(job["throughput_blocks"]):
-                measurement._synchronize(device)
-                start = time.perf_counter_ns()
-                for _ in range(job["throughput_calls"]):
-                    loaded(x)
-                measurement._synchronize(device)
-                seconds = (time.perf_counter_ns() - start) / 1e9
-                blocked.append({"calls": job["throughput_calls"], "seconds": seconds,
-                                "samples_per_second": len(x) * job["throughput_calls"] / seconds})
+                block = measurement.measure_inference_block(
+                    lambda: loaded(x), calls=job["throughput_calls"], batch_size=len(x),
+                    clock_ns=time.perf_counter_ns, synchronize=lambda: measurement._synchronize(device))
+                del block["batch_size"]  # Keep the existing worker result format.
+                blocked.append(block)
     stage("drain")
     memory = {"process_rss_bytes": measurement._rss(), "loaded_tensor_bytes": measurement.tensor_state_bytes(loaded),
         "cuda_allocated_before_load_bytes": allocated_before,
