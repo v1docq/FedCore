@@ -111,8 +111,11 @@ def age2_truncation():
             return _truthful_order(points, size), "truthful_crowding_degenerate_age2_front"
         candidates = Population.new(F=np.asarray(_normalize(distinct), dtype=float))
         problem = Problem(n_var=0, n_obj=len(active))
-        survivors = selector.do(problem, candidates, n_survive=size, return_indices=True,
-                                random_state=np.random.default_rng(0))
+        try:
+            survivors = selector.do(problem, candidates, n_survive=size, return_indices=True,
+                                    random_state=np.random.default_rng(0))
+        except (ArithmeticError, np.linalg.LinAlgError):
+            return _truthful_order(points, size), "truthful_crowding_invalid_age2_geometry"
         if np.isnan(candidates.get("crowding")).any() or len(survivors) != size:
             return _truthful_order(points, size), "truthful_crowding_invalid_age2_geometry"
         return [by_value[distinct[index]] for index in survivors], "pymoo_AGE_MOEA_II"

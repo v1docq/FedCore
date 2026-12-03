@@ -62,6 +62,21 @@ def test_age2_delegates_to_author_survival_and_handles_identical_points():
     assert actual == [0, 1, 2] and method == "stable_fill_distinct_then_ties"
 
 
+def test_age2_uses_recorded_fallback_when_projection_fails(monkeypatch):
+    pytest.importorskip("pymoo")
+    pytest.importorskip("numba")
+    from pymoo.algorithms.moo.age2 import AGEMOEA2Survival
+
+    def fail_projection(*args, **kwargs):
+        raise ZeroDivisionError("degenerate projection")
+
+    monkeypatch.setattr(AGEMOEA2Survival, "do", fail_projection)
+    points = [(0., 1.), (.2, .8), (.5, .5), (1., 0.)]
+    chosen, method = age2_truncation()(points, 3)
+    assert tuple(chosen) == survivor_indices(points, 3, SurvivorSelection.TRUTHFUL_CROWDING)[0]
+    assert method == "truthful_crowding_invalid_age2_geometry"
+
+
 def _space(monkeypatch):
     from fedcore.algorithm.heterogeneous import cv
 
@@ -154,7 +169,7 @@ def test_h1_uses_common_catalog_and_keeps_the_homogeneous_constraint_in_variatio
         assert initial_genotypes == prefix
         mutations = [grammar_adapter.mutation_planner(prefix[0], space, seed=seed, charged=2, maximum=8, initial=2)
                      for seed in range(12)]
-        assert any(move.action == "homogeneous_family_change" for move in mutations)
+        assert any(move.kind == "homogeneous_family_change" for move in mutations)
         for move in mutations:
             assert len({recipe_family(gene.recipe) for gene in move.genotype.genes}) == 1
         return {}
