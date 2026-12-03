@@ -95,7 +95,7 @@ def _resources(path, uuid, counters):
                 gpu=gpu)
 
 
-def preflight(path, uuid, counters, deadline, *, samples=30):
+def preflight(path, uuid, counters, deadline, *, samples=30, gpu_utilization_limit_pct=10):
     import psutil
     quiet = []
     for _ in range(samples):
@@ -104,9 +104,11 @@ def preflight(path, uuid, counters, deadline, *, samples=30):
         row = _resources(path, uuid, counters)
         gpu = row["gpu"]
         row["cpu_pct"] = cpu
+        gpu_above_limit = (gpu is not None and gpu_utilization_limit_pct is not None
+                           and gpu["utilization"] > gpu_utilization_limit_pct)
         if (cpu > 25 or row["ram_free"] < 8 * GIB or row["system_free"] < 20 * GIB
-                or row["data_free"] < 100 * GIB or
-                gpu and (gpu["utilization"] > 10 or gpu["free_bytes"] < 12 * GIB or gpu["compute"])):
+                or row["data_free"] < 100 * GIB or gpu_above_limit
+                or gpu and (gpu["free_bytes"] < 12 * GIB or gpu["compute"])):
             quiet.clear()
         else:
             quiet.append(row)
@@ -157,7 +159,8 @@ def _observe_child(plan_path, plan, out, counters, *, uuid, deadline, batch, win
     out.mkdir()
     worker_deadline = deadline - (300. if plan["stage"] in {"pilot", "search", *PARETO_STAGES} else 5.)
     samples = 180 if "admission_plan" in plan else 30
-    before = preflight(out, uuid, counters, worker_deadline, samples=samples)
+    before = preflight(out, uuid, counters, worker_deadline, samples=samples,
+                       gpu_utilization_limit_pct=plan.get("gpu_utilization_limit_pct", 10))
     publish(out / "preflight.json", before)
     original_pids = before[-1]["gpu"]["pid_births"] if uuid else {}
     command = [sys.executable, str(Path(__file__).resolve()), "--worker", str(plan_path), "--job", str(out)]
@@ -319,6 +322,14 @@ def launch(args):
         validate_gpu_uuid(args.uuid)
     elif args.uuid is not None:
         raise ValueError("CPU timing uses an explicit CPU-only process")
+    if args.ignore_gpu_utilization and args.stage not in GPU_STAGES - TIMING_STAGES:
+        raise ValueError("Ignoring GPU utilization is limited to recovery and search")
+    window_seconds = WINDOWS[args.stage]
+    if args.q_only_seconds is not None:
+        if (args.stage != "q_only" or args.continue_admission_from is not None
+                or not 5 < args.q_only_seconds <= window_seconds):
+            raise ValueError("A shorter window requires a new Q-only admission within the original cap")
+        window_seconds = args.q_only_seconds
     required = {**{stage: ("pilot", "exact_table") for stage in PARETO_STAGES},
                 "pareto_search_exact": ("pilot",), "q_only": ("pilot",),
                 "search": ("pilot",), "cpu_timing": ("pilot", "search"),
@@ -329,7 +340,7 @@ def launch(args):
     if root.drive.upper() != "D:":
         raise ValueError("The local run and intermediate files belong on drive D:")
     start = time.perf_counter()
-    deadline = start + WINDOWS[args.stage]
+    deadline = start + window_seconds
     filenames = {name: str(Path(getattr(args, name)).resolve(strict=True)) if getattr(args, name) else None
                  for name in ("checkpoint", "data_root", "pilot", "search", "noise", "exact_table")}
     if args.stage in {"search", *PARETO_STAGES}:
@@ -343,6 +354,7 @@ def launch(args):
         from fedcore.experiments.heterogeneous_qonly_local import _prior_context
         _prior_context(Path(filenames["pilot"]))
     plan = dict(schema="fedcore-heterogeneous-local-v1", stage=args.stage, uuid=args.uuid,
+                gpu_utilization_limit_pct=None if args.ignore_gpu_utilization else 10,
                 source_revision=subprocess.check_output(("git","rev-parse","HEAD"), cwd=ROOT, text=True).strip(),
                 source_files=_source_files(), hard_deadline=deadline, started_at=start, **filenames)
     plan["inputs"] = {name: sha(plan[name]) for name in ("pilot", "search", "noise", "exact_table") if plan[name]}
@@ -437,6 +449,9 @@ def main():
         parser.add_argument("--" + name)
     parser.add_argument("--resume-pilot-from")
     parser.add_argument("--continue-admission-from")
+    parser.add_argument("--ignore-gpu-utilization", action="store_true",
+                        help="Remove the GPU utilization cap for recovery and search admission")
+    parser.add_argument("--q-only-seconds", type=int, help="Shorter bound for a new Q-only window")
     for name in ("batch", "window"):
         parser.add_argument("--" + name, type=int)
     parser.add_argument("--deadline", type=float)

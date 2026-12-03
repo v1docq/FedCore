@@ -23,6 +23,7 @@ ARMS = ("dense", "hybrid")
 MODES = {1: "p95_b1_ms", 128: "throughput_b128"}
 WARMUP = 50
 CALLS_PER_SIDE = {1: 10, 128: 50}
+CPU_BATCH128_CALLS = (4, CALLS_PER_SIDE[128])
 AA_INITIAL = 8
 AB_PAIRS = 20
 AA_FINAL = 20
@@ -33,14 +34,25 @@ CPU = "CPUExecutionProvider"
 CUDA = "CUDAExecutionProvider"
 
 
-def protocol():
+def protocol(*, batch128_calls=CALLS_PER_SIDE[128]):
+    if type(batch128_calls) is not int or batch128_calls not in CPU_BATCH128_CALLS:
+        raise ValueError("Batch 128 requires a supported count of calls per side")
     return dict(windows=2, batches=[1, 128], warmup_calls_per_reload=WARMUP,
-                calls_per_side={str(batch): calls for batch, calls in CALLS_PER_SIDE.items()},
+                calls_per_side={"1": CALLS_PER_SIDE[1], "128": batch128_calls},
                 aa_initial_pairs=AA_INITIAL, ab_pairs=AB_PAIRS, aa_final_pairs=AA_FINAL,
                 aa_median_ratio=[.95, 1.05], aa_order_ratio=[.9, 1.1],
                 aa_pair_ratio=[.85, 1.15], aa_pairs_in_band=[7, 18],
                 repeatability_ratio=list(WINDOW_REPEATABILITY), practical_speedup=PRACTICAL_SPEEDUP,
                 practical_faster_pairs=PAIRS_FASTER, p95_method="inclusive linear interpolation")
+
+
+def _configured_calls(config):
+    profile = config["protocol"]
+    calls = profile["calls_per_side"]["128"]
+    if (profile != protocol(batch128_calls=calls)
+            or config.get("gpu_uuid") and calls != CALLS_PER_SIDE[128]):
+        raise ValueError("The frozen timing protocol differs from the supported runtime profile")
+    return profile["calls_per_side"]
 
 
 def _placement(events):
@@ -132,8 +144,8 @@ def prepare_package(ort, package, provider, inputs, output, *, arm, deadline):
     return tuple(_session(ort, path, provider) for _ in range(2))
 
 
-def _measure_side(run, *, output, batch, clock_ns, deadline, label):
-    count = CALLS_PER_SIDE[batch]
+def _measure_side(run, *, output, batch, clock_ns, deadline, label, calls=None):
+    count = CALLS_PER_SIDE[batch] if calls is None else calls
     elapsed = []
     attempted = 0
     block = None
@@ -184,9 +196,11 @@ def _evidence_summary(output, batch, *, ab, post):
                              p95=_percentile(speedups, .95), faster_pairs=sum(value > 1 for value in speedups)))
 
 
-def measure_window(groups, inputs, output, *, deadline, clock_ns=time.perf_counter_ns, verify=None):
+def measure_window(groups, inputs, output, *, deadline, clock_ns=time.perf_counter_ns, verify=None,
+                   batch128_calls=CALLS_PER_SIDE[128]):
     """Each batch has its own warmed A/A→AB/BA→A/A sequence and admission."""
     results = {}
+    calls = protocol(batch128_calls=batch128_calls)["calls_per_side"]
     for batch, metric in MODES.items():
         runners = {arm: tuple(lambda session=session: session.run(None, inputs[batch]) for session in groups[arm])
                    for arm in ARMS}
@@ -200,7 +214,7 @@ def measure_window(groups, inputs, output, *, deadline, clock_ns=time.perf_count
                 for side in order:
                     arm, reload = arms[side]
                     times[side] = _measure_side(runners[arm][reload], output=output, batch=batch,
-                        clock_ns=clock_ns, deadline=deadline,
+                        clock_ns=clock_ns, deadline=deadline, calls=calls[str(batch)],
                         label=dict(phase=phase, pair=index, order=order, side=side, arm=arm, reload=reload))
                 row = dict(order=order, ratio=times["B"] / times["A"])
                 ratios.append(row)
@@ -232,7 +246,7 @@ def _positive(value):
     return type(value) in (float, int) and math.isfinite(value) and value > 0
 
 
-def _complete_observations(row, batch):
+def _complete_observations(row, batch, calls):
     anchors = row.get("aa_final_anchor", {})
     samples = row.get("samples", {})
     effects = row.get("speedup", {})
@@ -242,10 +256,10 @@ def _complete_observations(row, batch):
         return False
     for arm in ARMS:
         if batch == 1:
-            if len(samples[arm]) != AB_PAIRS * CALLS_PER_SIDE[batch] or not all(map(_positive, samples[arm])):
+            if len(samples[arm]) != AB_PAIRS * calls or not all(map(_positive, samples[arm])):
                 return False
         elif len(samples[arm]) != AB_PAIRS or any(
-                block["calls"] != CALLS_PER_SIDE[batch] or block["batch_size"] != batch
+                block["calls"] != calls or block["batch_size"] != batch
                 or not _positive(block["seconds"]) or not _positive(block["samples_per_second"])
                 for block in samples[arm]):
             return False
@@ -256,6 +270,7 @@ def combine_windows(windows, *, config):
     """One pair/window is the uncertainty unit. Never admit across profiles."""
     from fedcore.algorithm.heterogeneous.contracts import fingerprint
 
+    calls = _configured_calls(config)
     ordered = sorted(windows, key=lambda row: row["admission"]["window"])
     profiles = [row["profile"] for row in ordered]
     profile = profiles[0] if profiles else None
@@ -277,7 +292,7 @@ def combine_windows(windows, *, config):
     for batch, metric in MODES.items():
         observations = [row["metrics"][metric] for row in ordered if metric in row["metrics"]]
         started = [row for row in observations if row["initial_aa_passed"]]
-        summaries = [row for row in started if _complete_observations(row, batch)]
+        summaries = [row for row in started if _complete_observations(row, batch, calls[str(batch)])]
         reasons = []
         if not complete or len(observations) != 2:
             reasons.append("incomplete_windows")
@@ -331,8 +346,7 @@ def run_worker(config, directory, *, window, deadline):
     from fedcore.algorithm.heterogeneous.backend import inspect_deployment_files
     from fedcore.algorithm.heterogeneous.contracts import DeploymentFiles, fingerprint
     require_time(deadline)
-    if config["protocol"] != protocol():
-        raise ValueError("The frozen timing protocol differs from the worker implementation")
+    calls = _configured_calls(config)
     provider = CUDA if config["gpu_uuid"] else CPU
     if provider not in ort.get_available_providers():
         raise ValueError(f"ONNX Runtime does not advertise {provider}")
@@ -371,7 +385,8 @@ def run_worker(config, directory, *, window, deadline):
     publish(directory / "admission.json",
             dict(window=window, worker_id=uuid4().hex, pid=os.getpid(), config_id=fingerprint(config),
                  profile_id=profile["id"], packages=config["packages"]))
-    results = measure_window(groups, inputs, directory, deadline=deadline, verify=verify)
+    results = measure_window(groups, inputs, directory, deadline=deadline, verify=verify,
+                             batch128_calls=calls["128"])
     require_time(deadline)
     publish(directory / "window.json", dict(profile_id=profile["id"], pid=os.getpid(), metrics=results))
     return results
