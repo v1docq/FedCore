@@ -145,4 +145,10 @@ def verify_h2_replay(archive, deadline):
     except _ReplayBoundary:
         require_time(deadline)
         return replay.proof()
+    # GOLEM's disabled progress bar suppresses the signal on context exit.
+    if (replay.past_pending_check and result["charged_evaluations"] == ARM_PAID
+            and sum(row["event"] == "evaluated" for row in result["trace"]) == COMPLETE
+            and result["trace_failure"] is None):
+        require_time(deadline)
+        return replay.proof()
     raise ValueError(f"CPU replay stopped before validating H2 attempt 15: {result['stop_reason']}; {result['reason']}")
