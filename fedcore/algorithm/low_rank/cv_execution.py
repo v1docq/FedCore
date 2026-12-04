@@ -8,9 +8,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import math
 
 import torch
 
+from .artifacts import ArtifactStoreError, FrozenSpectrumKey, StatisticsSnapshot
 from .candidate_storage import (CandidateStorageError, capture_inventory, clone_preserving_storages,
     inventory_cost, inventory_fingerprint, storage_guard)
 from .compression_graph import CalibrationRef, ModelVersion, RuntimeOptions
@@ -22,7 +24,8 @@ from .grammar_execution import StructuralInvalid, NumericalFailure, ResourceFail
 from .plans import ValidationFailure, Violation
 from .topology import replace_modules_atomically
 from fedcore.algorithm.pruning.sparse.cv_channels import (
-    BLOCK_PATHS, BLOCK_OUTPUTS, CifarResNet18, validate_cv_model, build_compact_block, select_internal_channels)
+    BLOCK_PATHS, BLOCK_OUTPUTS, CifarResNet18, validate_cv_model, build_compact_block, select_internal_channels,
+    frozen_conv2_spectrum)
 
 
 @dataclass(frozen=True)
@@ -92,11 +95,11 @@ def _invalid(code, path, message):
 
 
 @torch.no_grad()
-def execute_cv_workflow(model, calibration, workflow):
+def execute_cv_workflow(model, calibration, workflow, *, _statistics_transaction=None):
     """Rebind exactly, build independent blocks, atomically apply and round-trip.
 
     The source is never forwarded or mutated. Calibration is content-bound but
-    this weight-only structural/Frobenius profile does not estimate statistics.
+    the structural/Frobenius profile observes weights only.
     Source tensors, modes, storage and CPU RNG are unchanged on every outcome.
     """
     failure = validate_cv_workflow(workflow)
@@ -122,7 +125,9 @@ def execute_cv_workflow(model, calibration, workflow):
                     continue
                 source = model.get_submodule(path)
                 keep = select_internal_channels(source, block.internal_width)
-                replacement = build_compact_block(source, keep, block.rank)
+                spectrum = (_shared_spectrum(_statistics_transaction, space, path, source.conv2.weight, keep)
+                            if _statistics_transaction is not None and block.rank is not None else None)
+                replacement = build_compact_block(source, keep, block.rank, spectrum=spectrum)
                 for name, parameter in replacement.named_parameters():
                     source_name = "conv2.weight" if name.startswith("conv2.") else name
                     parameter.requires_grad_(dict(source.named_parameters())[source_name].requires_grad)
@@ -175,5 +180,24 @@ def execute_cv_workflow(model, calibration, workflow):
             return CVWorkflowSuccess(restored, workflow, payload, capture_inventory(restored), evidence)
     except CandidateStorageError as error:
         return ResourceFailure(error.violations[0].code, str(error))
+    except ArtifactStoreError as error:
+        return ResourceFailure(error.violations[0].code, str(error))
     except (ValueError, TypeError, RuntimeError, KeyError, AttributeError) as error:
         return NumericalFailure("CVExecutionFailed", str(error))
+
+
+def _shared_spectrum(transaction, space, path, weight, keep):
+    key = FrozenSpectrumKey(
+        space.source.fingerprint, space.source.graph_version, path + ".conv2",
+        space.calibration.fingerprint, keep, int(weight.shape[0]),
+        f"cv2_fp64_thin_svd_v1/torch={torch.__version__}/threads={torch.get_num_threads()}")
+    cached = transaction.lookup(key)
+    if cached is not None:
+        return cached.tensors
+    size = 8 * sum(math.prod(shape) for shape in key.shapes)
+    transaction.reserve(key, size)
+    storage_guard(2 * size, space.options.max_peak_bytes)
+    spectrum = tuple(frozen_conv2_spectrum(weight, keep))
+    snapshot = StatisticsSnapshot(spectrum, (key.passport,), key.statistic)
+    transaction.put(key, snapshot, max_peak_bytes=space.options.max_peak_bytes)
+    return spectrum

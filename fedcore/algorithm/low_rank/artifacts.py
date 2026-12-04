@@ -67,9 +67,49 @@ class StatisticsKey:
 
 
 @dataclass(frozen=True)
+class FrozenSpectrumKey:
+    """One numerical observation of the exact selected frozen Conv2 weights."""
+
+    source_fingerprint: str
+    graph_version: str
+    path: str
+    calibration_fingerprint: str
+    coordinates: tuple[int, ...]
+    original_channels: int
+    solver_version: str
+
+    statistic = ArtifactKind.FROZEN_CONV2_SPECTRUM
+
+    @property
+    def passport(self):
+        return StatisticsPassport(
+            self.source_fingerprint, self.graph_version, self.source_fingerprint,
+            self.path + ":weight:" + self.digest, self.calibration_fingerprint, normalization="none",
+            method_version=self.solver_version)
+
+    @property
+    def digest(self):
+        if (type(self) is not FrozenSpectrumKey
+                or any(type(v) is not str or not v for v in (self.source_fingerprint, self.graph_version,
+                    self.path, self.calibration_fingerprint, self.solver_version))
+                or type(self.original_channels) is not int or not 1 <= self.original_channels <= 512
+                or type(self.coordinates) is not tuple or not self.coordinates
+                or any(type(i) is not int or not 0 <= i < self.original_channels for i in self.coordinates)
+                or tuple(sorted(set(self.coordinates))) != self.coordinates):
+            raise ArtifactStoreError("InvalidProvenance", "key", "Exact frozen Conv2 coordinates and provenance required")
+        return hashlib.sha256(json.dumps(asdict(self), sort_keys=True).encode()).hexdigest()
+
+    @property
+    def shapes(self):
+        rows, columns = self.original_channels, 9 * len(self.coordinates)
+        k = min(rows, columns)
+        return (rows, k), (k,), (k, columns)
+
+
+@dataclass(frozen=True)
 class StatisticRef:
     key_digest: str
-    provenance: StatisticsKey
+    provenance: StatisticsKey | FrozenSpectrumKey
 
 
 @dataclass(frozen=True)
@@ -82,8 +122,8 @@ class StatisticsSnapshot:
 def _bytes(snapshot):
     if (type(snapshot) is not StatisticsSnapshot or type(snapshot.tensors) is not tuple
             or not snapshot.tensors or type(snapshot.passports) is not tuple
-            or len(snapshot.tensors) != len(snapshot.passports)
             or type(snapshot.kind) is not ArtifactKind
+            or len(snapshot.passports) != (1 if snapshot.kind is ArtifactKind.FROZEN_CONV2_SPECTRUM else len(snapshot.tensors))
             or any(type(p) is not StatisticsPassport or not _metadata_only(p) for p in snapshot.passports)
             or any(not isinstance(t, torch.Tensor) or t.device.type != "cpu" or t.dtype != torch.float64
                    or t.layout != torch.strided or not t.numel() for t in snapshot.tensors)):
@@ -122,6 +162,10 @@ def _validate_snapshot(key, snapshot):
     size = _bytes(snapshot)
     if snapshot.kind is not key.statistic:
         raise ArtifactStoreError("InvalidSnapshot", "snapshot.kind", "Statistic meaning must match its provenance")
+    if type(key) is FrozenSpectrumKey:
+        if snapshot.passports != (key.passport,) or tuple(tuple(t.shape) for t in snapshot.tensors) != key.shapes:
+            raise ArtifactStoreError("InvalidSnapshot", "snapshot", "Frozen spectrum requires its exact passport and thin SVD factors")
+        return size
     if snapshot.kind is not ArtifactKind.INPUT_SECOND_MOMENT and len(snapshot.tensors) != 1:
         raise ArtifactStoreError("InvalidSnapshot", "snapshot", "Absolute statistics have one feature vector")
     for index, (tensor, passport) in enumerate(zip(snapshot.tensors, snapshot.passports)):
@@ -172,7 +216,7 @@ class StatisticsStore:
 
     def _borrow(self, ref, expected):
         self._open()
-        if (type(ref) is not StatisticRef or type(expected) is not StatisticsKey
+        if (type(ref) is not StatisticRef or type(expected) not in (StatisticsKey, FrozenSpectrumKey)
                 or ref.provenance != expected or ref.key_digest != expected.digest):
             raise ArtifactStoreError("StaleArtifact", "reference", "Saved reference does not match expected statistics provenance")
         if expected not in self._entries:
@@ -210,6 +254,8 @@ class StatisticsStore:
         transaction = _Transaction(self)
         try:
             yield transaction
+            if transaction.discarded:
+                return
             if transaction.pending.keys() != transaction.reservations.keys():
                 raise ArtifactStoreError("IncompleteTransaction", "store", "Every reservation must have a completed snapshot")
             self._entries.update(transaction.pending)
@@ -227,10 +273,15 @@ class _Transaction:
         self.store, self.pending, self.reservations = store, {}, {}
         self.reserved = 0
         self.finished = False
+        self.discarded = False
 
     def _open(self):
-        if self.finished:
+        if self.finished or self.discarded:
             raise ArtifactStoreError("TransactionClosed", "store", "Transaction has completed")
+
+    def rollback(self):
+        self._open()
+        self.discarded = True
 
     def lookup(self, key):
         self._open()
