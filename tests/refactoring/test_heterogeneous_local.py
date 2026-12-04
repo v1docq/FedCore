@@ -1,3 +1,4 @@
+import json
 import time
 
 import pytest
@@ -68,3 +69,29 @@ def test_recovery_charges_failed_forward_without_marking_an_update_complete():
                       config=config, deadline=time.perf_counter() + 10,
                       progress=lambda event, updates: events.append((event, updates)))
     assert events == [("sgd_attempted", 1)]
+
+
+def test_h1_continues_only_before_worker_start_and_keeps_original_deadline(tmp_path):
+    from scripts import run_heterogeneous_local as runner
+
+    stage = "pareto_search_h1"
+    start = time.perf_counter()
+    original = dict(stage=stage, started_at=start, hard_deadline=start + runner.WINDOWS[stage],
+                    uuid="gpu", checkpoint="m0", pilot="pilot", data_root="data", exact_table="table",
+                    inputs={"pilot": "pilot-sha", "exact_table": "table-sha"})
+    (tmp_path / "plan.json").write_text(json.dumps(original), encoding="utf-8")
+    (tmp_path / "failure.json").write_text(json.dumps({
+        "reason": "Local window did not get three consecutive quiet resource samples"}), encoding="utf-8")
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "preflight.jsonl").write_text('{"quiet_count":0}\n' * 30, encoding="utf-8")
+
+    next_plan = dict(original, started_at=start + 40, hard_deadline=original["hard_deadline"] + 40,
+                     inputs=original["inputs"].copy())
+    assert runner._continue_admission(next_plan, tmp_path) == original["hard_deadline"]
+    assert next_plan["started_at"] == start
+    assert "admission_samples" in next_plan["inputs"]
+
+    (work / "worker.log").touch()
+    with pytest.raises(ValueError, match="zero worker activity"):
+        runner._continue_admission(dict(original, started_at=start + 40), tmp_path)

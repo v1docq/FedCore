@@ -383,7 +383,7 @@ def launch(args):
         plan["selection"] = str(Path(plan["search"]).parent / "selection.json")
         plan["inputs"]["selection"] = sha(plan["selection"])
     if args.continue_admission_from:
-        deadline = _continue_q_only_admission(plan, Path(args.continue_admission_from))
+        deadline = _continue_admission(plan, Path(args.continue_admission_from))
     _verify_source(plan)
     root.mkdir()
     plan_path = root / "plan.json"
@@ -398,8 +398,8 @@ def launch(args):
     print(json.dumps(summary, allow_nan=False))
 
 
-def _continue_q_only_admission(plan, previous):
-    """Keep the original clock when background use prevented starting the worker."""
+def _continue_admission(plan, previous):
+    """Keep the original clock when hardware admission never launched the worker."""
     previous = previous.resolve(strict=True)
     worker = previous / "work"
     original_path = previous / "plan.json"
@@ -407,17 +407,20 @@ def _continue_q_only_admission(plan, previous):
     original = json.loads(original_path.read_text(encoding="utf-8"))
     failure = json.loads(failure_path.read_text(encoding="utf-8"))
     samples = (worker / "preflight.jsonl").read_text(encoding="utf-8").splitlines()
-    if (plan["stage"] != "q_only" or original["stage"] != "q_only" or original.get("admission_plan")
-            or any(original[key] != plan[key] for key in ("uuid", "checkpoint", "pilot", "data_root"))
-            or original["inputs"]["pilot"] != plan["inputs"]["pilot"]
+    stage = plan["stage"]
+    if (stage not in {"q_only", "pareto_search_h1"} or original["stage"] != stage
+            or original.get("admission_plan")
+            or any(original[key] != plan[key] for key in ("uuid", "checkpoint", "pilot", "data_root", "exact_table"))
+            or original["inputs"] != plan["inputs"]
             or failure["reason"] != "Local window did not get three consecutive quiet resource samples"
             or len(samples) != 30 or any(json.loads(row)["quiet_count"] >= 3 for row in samples)
-            or any((worker / name).exists() for name in ("worker.log", "runtime.json", "supervisor.json"))
-            or not math.isclose(original["hard_deadline"] - original["started_at"], WINDOWS["q_only"])
+            or any((worker / name).exists() for name in
+                   ("worker.log", "runtime.json", "supervisor.json", "resources.jsonl", "scratch.json"))
+            or not math.isclose(original["hard_deadline"] - original["started_at"], WINDOWS[stage])
             or plan["started_at"] < original["started_at"]):
-        raise ValueError("Only a stopped Q-only admission with zero worker activity can continue")
+        raise ValueError("Only the original Q-only or H1 admission with zero worker activity can continue")
     deadline = original["hard_deadline"]
-    require_time(deadline, reserve=30.)
+    require_time(deadline, reserve=300. if stage == "pareto_search_h1" else 30.)
     plan.update(hard_deadline=deadline, started_at=original["started_at"])
     for key, path in (("admission_plan", original_path), ("admission_failure", failure_path),
                       ("admission_samples", worker / "preflight.jsonl")):
