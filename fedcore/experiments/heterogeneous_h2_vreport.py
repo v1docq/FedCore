@@ -66,6 +66,26 @@ def _canonical_packages(slots, archive, pilot_root, deadline):
     return packages, aliases
 
 
+def _verify_resume_payments(work, result, launch):
+    from .heterogeneous_h2_resume import ARM, ARM_PAID, COMPLETE, LIMIT
+
+    keys = ("resume_source_plan", "resume_supervisor", "resume_journal", "resume_marker", "resume_proof")
+    if any(sha(Path(launch[key])) != launch["inputs"][key] for key in keys):
+        raise ValueError("An archived H2 resume source changed before Vreport")
+    proof = _read(Path(launch["resume_proof"]))["archive"]
+    journal = work / ARM / "search.jsonl"
+    trace = [json.loads(line) for line in journal.read_text(encoding="utf-8").splitlines()]
+    payments = [row.get("payment") for row in trace if row["event"] == "evaluation_started"]
+    rows = _matched_prefix(journal, LIMIT)
+    receipt_hashes = [_read(journal.parent / row["workflow_fingerprint"] / "receipt.json")["prior_receipt_sha256"]
+                      for row in rows[:COMPLETE]]
+    if (result.get("resume") != proof or launch["previously_charged_in_resumed_arm"] != ARM_PAID
+            or payments != ["archived"] * COMPLETE + ["settle_existing"] + ["new"] * (LIMIT - ARM_PAID)
+            or rows[ARM_PAID - 1]["workflow_fingerprint"] != proof["workflow"]
+            or receipt_hashes != proof["receipt_sha256"]):
+        raise ValueError("H2 must carry every archived payment into the resumed arm exactly once")
+
+
 def evaluate_h2_report(archive, archive_sha256, data_root, output, deadline):
     from .heterogeneous_data import CifarTrainingData
     from .heterogeneous_local import report_deployments
@@ -84,6 +104,8 @@ def evaluate_h2_report(archive, archive_sha256, data_root, output, deadline):
             prior and (launch["paid_attempts_per_arm"] != paid_attempts or any(
                 sha(Path(launch[key])) != launch["inputs"][key] for key in ("retry_plan", "retry_supervisor", "retry_journal")))):
         raise ValueError("H2 archive does not match an authorized paid budget")
+    if "resume_proof" in launch:
+        _verify_resume_payments(work, result, launch)
     if (plan["comparison"] != "pareto_search_h2" or launch["stage"] != plan["comparison"]
             or plan["fitness_context"] != vsearch or plan["report_stage"] != "separate_cpu"
             or plan["population"] != POPULATION

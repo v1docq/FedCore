@@ -192,7 +192,8 @@ def _source_files(stage=None):
     if stage == "pareto_search_h1":
         paths += ("fedcore/experiments/heterogeneous_pilot.py",)
     elif stage == "pareto_search_h2":
-        paths += ("fedcore/interfaces/fedcore_optimizer.py", "fedcore/interfaces/fedcore_dispatcher.py")
+        paths += ("fedcore/interfaces/fedcore_optimizer.py", "fedcore/interfaces/fedcore_dispatcher.py",
+                  "fedcore/experiments/heterogeneous_h1_vreport.py", "fedcore/experiments/heterogeneous_h2_resume.py")
     return {name: sha(ROOT / name) for name in paths}
 
 
@@ -234,6 +235,21 @@ def _gpu_blocked(gpu, original_pids, owned_pids, *, allow_background_contexts):
         for pid, birth in gpu["pid_births"].items())
 
 
+def _check_deadline_marker(marker):
+    for attempt in range(4):
+        try:
+            active = json.loads(marker.read_text(encoding="utf-8"))
+            if marker.is_file():
+                require_time(active["deadline"])
+            return
+        except FileNotFoundError:
+            return
+        except PermissionError:
+            if attempt == 3:
+                raise
+            time.sleep(.01)
+
+
 def _observe_child(plan_path, plan, out, counters, *, uuid, deadline, batch, window, snapshot=gpu_snapshot):
     out.mkdir()
     worker_deadline = deadline - (300. if plan["stage"] in {"pilot", "search", *PARETO_STAGES} else 5.)
@@ -259,12 +275,14 @@ def _observe_child(plan_path, plan, out, counters, *, uuid, deadline, batch, win
     require_time(worker_deadline)
     with (out / "worker.log").open("xb") as log, (out / "stderr.log").open("xb") as errors:
         tree, status, failure, terminated, gone, returncode = None, "failed", None, False, False, None
-        observation_gap = None
+        observation_gap, failed_operation, failed_path = None, None, None
+        operation = "start_owned_job"
         began = time.perf_counter()
         try:
             tree = OwnedWindowsTree(command, ROOT, log, errors, env=env)
             last_gpu, last_snapshot, peak = 0., began, 0
             while tree.active_count():
+                operation = "capture_owned_resources"
                 require_time(worker_deadline)
                 now = time.perf_counter()
                 if now - last_snapshot > 2:
@@ -278,25 +296,25 @@ def _observe_child(plan_path, plan, out, counters, *, uuid, deadline, batch, win
                     raise MemoryError("Observed process-tree RSS exceeded 12 GiB")
                 last_snapshot = now
                 for marker in (out / "active-request.json", out / "active-arm.json"):
-                    try:
-                        active = json.loads(marker.read_text(encoding="utf-8"))
-                    except FileNotFoundError:
-                        continue
-                    if marker.is_file():
-                        require_time(active["deadline"])
+                    operation = f"read_{marker.name}"
+                    _check_deadline_marker(marker)
                 if now - last_gpu >= .75:
+                    operation = "sample_hardware_resources"
                     row = _resources(out, uuid, counters, snapshot)
                     gpu = row["gpu"]
+                    operation = "write_resource_journal"
                     append(out / "resources.jsonl", rss=rss, members=members, **row)
                     if row["ram_free"] < 6*GIB or row["system_free"] < 15*GIB or row["data_free"] < 50*GIB:
                         raise MemoryError("Available RAM or disk dropped below the local floor")
                     if gpu:
+                        operation = "check_gpu_process_ownership"
                         live.update(tree.pids())
                         if _gpu_blocked(gpu, original_pids, live,
                                         allow_background_contexts=allow_background_contexts):
                             raise RuntimeError("Insufficient GPU memory or unexpected GPU process")
                     last_gpu = now
                 time.sleep(.12)
+                operation = "check_owned_processes"
             returncode = tree.poll()
             if returncode != 0:
                 raise RuntimeError("Worker did not terminate cleanly: " + str(returncode))
@@ -305,6 +323,7 @@ def _observe_child(plan_path, plan, out, counters, *, uuid, deadline, batch, win
             status = "completed"
         except Exception as error:
             failure = repr(error)
+            failed_operation, failed_path = operation, getattr(error, "filename", None)
         finally:
             try:
                 if tree is not None:
@@ -320,7 +339,8 @@ def _observe_child(plan_path, plan, out, counters, *, uuid, deadline, batch, win
                     tree.close()
             publish(out / "supervisor.json", dict(status=status, failure=failure, returncode=returncode,
                 owned_gone=gone, elapsed=time.perf_counter()-began, terminated=terminated,
-                peak_sampled_rss=locals().get("peak"), observation_gap_seconds=observation_gap))
+                peak_sampled_rss=locals().get("peak"), observation_gap_seconds=observation_gap,
+                failure_operation=failed_operation, failure_path=failed_path))
         if status != "completed" or not gone:
             raise RuntimeError(f"Local worker stopped: {failure}. Evidence: {out}")
     return json.loads((out / "result.json").read_text(encoding="utf-8"))
@@ -384,6 +404,10 @@ def worker(args):
         else:
             validate_exact_table(plan["exact_table"], plan["pilot"])
             budget = {"paid_attempts": plan["paid_attempts_per_arm"]} if "retry_plan" in plan else {}
+            if "resume_source_plan" in plan:
+                from fedcore.experiments.heterogeneous_h2_resume import H2Replay
+
+                budget["replay"] = H2Replay(Path(plan["resume_source_plan"]).parent)
             result = run_local_comparison(cv, out, plan["pilot"], args.deadline, Comparison(stage), **budget)
     else:
         result = run_searches(cv, out, plan["pilot"], args.deadline)
@@ -475,6 +499,11 @@ def launch(args):
             deadline = _prepare_h2_retry(plan, Path(args.retry_h2_from))
         else:
             deadline = _prepare_h1_retry(plan, Path(args.retry_h1_from))
+    if args.resume_h2_from or args.replay_proof:
+        if (not args.resume_h2_from or not args.replay_proof or args.retry_h1_from or args.retry_h2_from
+                or args.continue_admission_from or args.resume_pilot_from):
+            raise ValueError("An H2 continuation requires a single interrupted archive and confirmed replay proof")
+        deadline = _prepare_h2_resume(plan, Path(args.resume_h2_from), Path(args.replay_proof))
     _verify_source(plan)
     root.mkdir()
     plan_path = root / "plan.json"
@@ -637,6 +666,38 @@ def _prepare_h2_retry(plan, previous):
     return deadline
 
 
+def _prepare_h2_resume(plan, archive, proof_path):
+    from fedcore.experiments.heterogeneous_h2_resume import ARM_PAID, LIMIT, PREVIOUS_PAID, H2Replay
+
+    replay = H2Replay(archive)
+    original = replay.launch
+    stage = "pareto_search_h2"
+    proof_path = proof_path.resolve(strict=True)
+    proof = json.loads(proof_path.read_text(encoding="utf-8"))
+    identity = ("uuid", "checkpoint", "pilot", "data_root", "exact_table", "gpu_utilization_limit_pct",
+                "allow_background_gpu_contexts", "gpu_observer")
+    if (plan["stage"] != stage or any(plan[key] != original[key] for key in identity)
+            or any(original["inputs"].get(key) != digest for key, digest in plan["inputs"].items())
+            or proof["archive"] != replay.archive_identity() or proof["source_files"] != plan["source_files"]
+            or not math.isclose(original["hard_deadline"] - original["started_at"], WINDOWS[stage])
+            or plan["started_at"] < original["started_at"]):
+        raise ValueError("The H2 resume differs from its verified prefix, resources or original clock")
+    sources = {key: Path(original[key]) for key in ("retry_plan", "retry_supervisor", "retry_journal")}
+    if any(sha(path) != original["inputs"][key] for key, path in sources.items()):
+        raise ValueError("The first interrupted H2 window changed after the retry")
+    deadline = original["hard_deadline"]
+    require_time(deadline, reserve=300.)
+    plan.update(hard_deadline=deadline, started_at=original["started_at"], prior_paid_attempts=PREVIOUS_PAID,
+                paid_attempts_per_arm=LIMIT, previously_charged_in_resumed_arm=ARM_PAID)
+    work = replay.root / "work"
+    sources.update(resume_source_plan=replay.root / "plan.json", resume_supervisor=work / "supervisor.json",
+                   resume_journal=replay.journal, resume_marker=replay.request_path, resume_proof=proof_path)
+    for key, path in sources.items():
+        plan[key] = str(path)
+        plan["inputs"][key] = sha(path)
+    return deadline
+
+
 def _run_stage(stage, plan_path, root, deadline):
     if stage not in TIMING_STAGES:
         result = _run_child(plan_path, root / "work", deadline=deadline)
@@ -664,6 +725,8 @@ def main():
     parser.add_argument("--continue-admission-from")
     parser.add_argument("--retry-h1-from")
     parser.add_argument("--retry-h2-from")
+    parser.add_argument("--resume-h2-from")
+    parser.add_argument("--replay-proof")
     parser.add_argument("--ignore-gpu-utilization", action="store_true",
                         help="Remove the GPU utilization cap for recovery and search admission")
     parser.add_argument("--allow-background-gpu-contexts", action="store_true",

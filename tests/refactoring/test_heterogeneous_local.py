@@ -222,3 +222,25 @@ def test_h2_retry_preserves_original_window_and_debits_twenty_three_charges(tmp_
 
     with pytest.raises(ValueError, match="deadline and hardware policy"):
         runner._prepare_h2_retry(dict(original, allow_background_gpu_contexts=False), tmp_path)
+
+
+def test_deadline_marker_retries_windows_file_contention_without_ignoring_the_deadline(monkeypatch):
+    from scripts import run_heterogeneous_local as runner
+
+    class Marker:
+        reads = 0
+
+        def read_text(self, *, encoding):
+            self.reads += 1
+            if self.reads < 2:
+                raise PermissionError("temporary lock")
+            return '{"deadline": 0}'
+
+        def is_file(self):
+            return True
+
+    marker = Marker()
+    monkeypatch.setattr(runner.time, "sleep", lambda seconds: None)
+    with pytest.raises(TimeoutError):
+        runner._check_deadline_marker(marker)
+    assert marker.reads == 2

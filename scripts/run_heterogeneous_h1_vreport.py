@@ -8,7 +8,7 @@ import time
 
 
 ROOT = Path(__file__).resolve().parents[1]
-WINDOWS = {"prepare": 600, "report": 900, "h2-report": 900}
+WINDOWS = {"prepare": 600, "report": 900, "h2-report": 900, "h2-replay-check": 180}
 
 
 def _arguments():
@@ -26,7 +26,9 @@ def _arguments():
     h2.add_argument("--archive", required=True, type=Path)
     h2.add_argument("--archive-sha256", required=True)
     h2.add_argument("--data-root", required=True, type=Path)
-    for command in (prepare, report, h2):
+    replay = commands.add_parser("h2-replay-check")
+    replay.add_argument("--archive", required=True, type=Path)
+    for command in (prepare, report, h2, replay):
         command.add_argument("--output", required=True, type=Path)
         command.add_argument("--worker-deadline", type=float, help=argparse.SUPPRESS)
     return parser.parse_args()
@@ -39,6 +41,13 @@ def _worker(args):
 
     if args.stage == "prepare":
         prepare_h1_report(args.archive, args.archive_sha256, args.source_plan_sha256, args.output, args.worker_deadline)
+    elif args.stage == "h2-replay-check":
+        from fedcore.experiments.heterogeneous_h2_resume import verify_h2_replay
+        from fedcore.experiments.heterogeneous_local import publish
+        from scripts.run_heterogeneous_local import _source_files
+
+        proof = verify_h2_replay(args.archive, args.worker_deadline)
+        publish(args.output / "result.json", dict(archive=proof, source_files=_source_files("pareto_search_h2")))
     else:
         import torch
 

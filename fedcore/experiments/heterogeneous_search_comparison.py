@@ -437,7 +437,16 @@ def h2_phase_evidence(trace, arm, *, paid_attempts=PAID_ATTEMPTS):
     return dict(proposed=counts(proposed), paid=counts(paid), mismatched=mismatched)
 
 
-def run_local_comparison(cv, output, pilot_path, deadline, comparison, *, paid_attempts=PAID_ATTEMPTS):
+def _search_config(comparison, seed, population, paid_attempts):
+    h2 = comparison is Comparison.H2
+    return GrammarSearchConfig(seed=seed, population_size=population, generations=64,
+        max_evaluations=paid_attempts, max_seconds=ARM_SECONDS, max_proposals=PROPOSALS,
+        mutation_only=comparison is Comparison.H1,
+        paid_batch_boundaries=paid_phase_boundaries(paid_attempts, population) if h2 else (),
+        stagnation_timeout_minutes=H2_STAGNATION_TIMEOUT_MINUTES if h2 else None)
+
+
+def run_local_comparison(cv, output, pilot_path, deadline, comparison, *, paid_attempts=PAID_ATTEMPTS, replay=None):
     """Run one guarded local package using the existing recovery and heldout loaders."""
     from fedcore.algorithm.heterogeneous.backend import inspect_deployment_files
     from fedcore.algorithm.heterogeneous.selection import CandidateMeasurement, ObjectiveProfile, seal_storage_finalists
@@ -497,18 +506,28 @@ def run_local_comparison(cv, output, pilot_path, deadline, comparison, *, paid_a
         publish(out / f"prefix-{seed}.json", [genotype_payload(item) for item in prefix])
         for run in (runs if position == 0 else runs[::-1]):
             name = f"{seed}-{run.name}"
-            if time.perf_counter() + ARM_SECONDS >= deadline:
+            resume_arm = h2 and replay is not None and name == "101-E0"
+            arm_seconds = ARM_SECONDS - (replay.supervisor["elapsed"] if resume_arm else 0.)
+            if time.perf_counter() + arm_seconds >= deadline:
                 results.append(dict(seed=seed, name=run.name, status="insufficient_remaining_window"))
                 continue
             work = out / name
             work.mkdir()
             observations = {}
             started = time.perf_counter()
-            arm_hard = started + ARM_SECONDS
+            arm_hard = started + arm_seconds
             arm_end = arm_hard - ARM_FINALIZATION_SECONDS
 
             def evaluate(workflow):
-                request_hard = min(arm_hard, time.perf_counter() + 360.)
+                if resume_arm:
+                    require_time(arm_end)
+                    archived = replay.archived(workflow, work)
+                    if archived is not None:
+                        score, observation = archived
+                        observations[workflow.fingerprint] = observation
+                        return score
+                request_seconds = 359. if resume_arm and replay.attempt == 15 else 360.
+                request_hard = min(arm_hard, time.perf_counter() + request_seconds)
                 request_end = min(arm_end, request_hard - REQUEST_FINALIZATION_SECONDS)
                 with bounded_request(out, workflow.fingerprint, request_hard):
                     error, observation = cv.evaluate(workflow, work / workflow.fingerprint, request_end)
@@ -519,6 +538,8 @@ def run_local_comparison(cv, output, pilot_path, deadline, comparison, *, paid_a
                                       quality_ok(observation["quality"], control_row["quality"]))
 
             def emit(row):
+                if resume_arm:
+                    replay.check_event(row)
                 append(work / "search.jsonl", **row)
 
             def log_phase(row):
@@ -532,13 +553,12 @@ def run_local_comparison(cv, output, pilot_path, deadline, comparison, *, paid_a
                     tail = (item for item in homogeneous_genotypes(cv.space) if fingerprint(item) not in prefix_keys)
                     result = enumerate_catalog((*prefix, *tail), cv.space, evaluate, deadline=arm_end, emit=emit)
                 else:
-                    config = GrammarSearchConfig(seed=seed, population_size=population, generations=64,
-                        max_evaluations=paid_attempts, max_seconds=ARM_SECONDS, max_proposals=PROPOSALS,
-                        mutation_only=comparison is Comparison.H1, paid_batch_boundaries=batch_boundaries,
-                        stagnation_timeout_minutes=H2_STAGNATION_TIMEOUT_MINUTES if h2 else None)
+                    config = _search_config(comparison, seed, population, paid_attempts)
                     result = run_search(cv.space, config, evaluate, arm=run.arm, fitness_context=quality_context,
                         initial_genotypes=prefix, absolute_deadline=arm_end, trace_callback=emit, phase_callback=log_phase,
                         survivor_selection=run.survival, homogeneous_only=run.homogeneous, objectives=OBJECTIVES)
+            if resume_arm and not replay.past_pending_check:
+                raise ValueError("H2 resume refused new work because the original prefix did not replay")
             charged = result["charged_evaluations"]
             status = _arm_status(result, census=census, catalog=catalog, paid_attempts=paid_attempts)
             phases_h2 = h2_phase_evidence(result["trace"], run.arm, paid_attempts=paid_attempts) if h2 else None
@@ -588,6 +608,8 @@ def run_local_comparison(cv, output, pilot_path, deadline, comparison, *, paid_a
                     else "incomplete")
     summary = dict(comparison=comparison.value, searches=results, pairs=comparisons, selection_sha256=sha(seal),
                    status=panel_status)
+    if replay is not None and replay.past_pending_check:
+        summary["resume"] = replay.proof()
     publish(out / "comparison-vsearch.json", summary)
     if not h2 and panel_status in ("completed", "completed_by_time"):
         summary["vreport"] = report_sealed(cv, seal, deadline,
