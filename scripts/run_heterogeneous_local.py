@@ -304,7 +304,8 @@ def worker(args):
             result = run_local_exact_table(cv, out, plan["pilot"], args.deadline)
         else:
             validate_exact_table(plan["exact_table"], plan["pilot"])
-            result = run_local_comparison(cv, out, plan["pilot"], args.deadline, Comparison(stage))
+            budget = {"paid_attempts": plan["paid_attempts_per_arm"]} if "retry_plan" in plan else {}
+            result = run_local_comparison(cv, out, plan["pilot"], args.deadline, Comparison(stage), **budget)
     else:
         result = run_searches(cv, out, plan["pilot"], args.deadline)
     require_time(args.deadline)
@@ -384,6 +385,10 @@ def launch(args):
         plan["inputs"]["selection"] = sha(plan["selection"])
     if args.continue_admission_from:
         deadline = _continue_admission(plan, Path(args.continue_admission_from))
+    if args.retry_h1_from:
+        if args.continue_admission_from or args.resume_pilot_from:
+            raise ValueError("An H1 retry has its own preceding numerical run")
+        deadline = _prepare_h1_retry(plan, Path(args.retry_h1_from))
     _verify_source(plan)
     root.mkdir()
     plan_path = root / "plan.json"
@@ -429,6 +434,45 @@ def _continue_admission(plan, previous):
     return deadline
 
 
+def _prepare_h1_retry(plan, previous):
+    """Spend the rest of the original H1 window on four equally bounded searches."""
+    from fedcore.experiments.heterogeneous_search_comparison import PAID_ATTEMPTS, SEEDS
+
+    previous = previous.resolve(strict=True)
+    work = previous / "work"
+    plan_path = previous / "plan.json"
+    supervisor_path = work / "supervisor.json"
+    original = json.loads(plan_path.read_text(encoding="utf-8"))
+    stopped = json.loads(supervisor_path.read_text(encoding="utf-8"))
+    stage = "pareto_search_h1"
+    if (plan["stage"] != stage or original["stage"] != stage or "retry_plan" in original
+            or any(original[key] != plan[key] for key in
+                   ("uuid", "checkpoint", "pilot", "data_root", "exact_table", "gpu_utilization_limit_pct"))
+            or any(original["inputs"].get(key) != digest for key, digest in plan["inputs"].items())
+            or stopped["status"] != "failed" or stopped["owned_gone"] is not True
+            or stopped["failure"] != "RuntimeError('Insufficient GPU memory or unexpected GPU process')"
+            or not math.isclose(original["hard_deadline"] - original["started_at"], WINDOWS[stage])
+            or plan["started_at"] < original["started_at"]):
+        raise ValueError("An H1 retry requires the original interrupted operating window and data")
+    journals = sorted(work.glob("*-*/search.jsonl"))
+    if len(journals) != 1:
+        raise ValueError("Expected the interrupted first arm only")
+    journal, = journals
+    events = [json.loads(row) for row in journal.read_text(encoding="utf-8").splitlines()]
+    charges = [row["attempt_id"] for row in events if row["event"] == "evaluation_started"]
+    if charges != [1, 2]:
+        raise ValueError("The authorized H1 retry requires exactly two prior paid attempts")
+    deadline = original["hard_deadline"]
+    require_time(deadline, reserve=300.)
+    arm_count = 2 * len(SEEDS)
+    plan.update(hard_deadline=deadline, started_at=original["started_at"], prior_paid_attempts=len(charges),
+                paid_attempts_per_arm=(arm_count * PAID_ATTEMPTS - len(charges)) // arm_count)
+    for key, path in (("retry_plan", plan_path), ("retry_supervisor", supervisor_path), ("retry_journal", journal)):
+        plan[key] = str(path)
+        plan["inputs"][key] = sha(path)
+    return deadline
+
+
 def _run_stage(stage, plan_path, root, deadline):
     if stage not in TIMING_STAGES:
         result = _run_child(plan_path, root / "work", deadline=deadline)
@@ -454,6 +498,7 @@ def main():
         parser.add_argument("--" + name)
     parser.add_argument("--resume-pilot-from")
     parser.add_argument("--continue-admission-from")
+    parser.add_argument("--retry-h1-from")
     parser.add_argument("--ignore-gpu-utilization", action="store_true",
                         help="Remove the GPU utilization cap for recovery and search admission")
     parser.add_argument("--q-only-seconds", type=int, help="Shorter bound for a new Q-only window")

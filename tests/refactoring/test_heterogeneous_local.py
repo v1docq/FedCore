@@ -95,3 +95,34 @@ def test_h1_continues_only_before_worker_start_and_keeps_original_deadline(tmp_p
     (work / "worker.log").touch()
     with pytest.raises(ValueError, match="zero worker activity"):
         runner._continue_admission(dict(original, started_at=start + 40), tmp_path)
+
+
+def test_h1_retry_debits_interrupted_attempts_from_four_equal_budgets(tmp_path):
+    from scripts import run_heterogeneous_local as runner
+
+    stage = "pareto_search_h1"
+    start = time.perf_counter()
+    original = dict(stage=stage, started_at=start, hard_deadline=start + runner.WINDOWS[stage],
+                    uuid="gpu", checkpoint="m0", pilot="pilot", data_root="data", exact_table="table",
+                    gpu_utilization_limit_pct=None, inputs={"pilot": "pilot-sha", "exact_table": "table-sha"})
+    (tmp_path / "plan.json").write_text(json.dumps(original), encoding="utf-8")
+    arm = tmp_path / "work" / "101-homogeneous"
+    arm.mkdir(parents=True)
+    (arm.parent / "supervisor.json").write_text(json.dumps(dict(status="failed", owned_gone=True,
+        failure="RuntimeError('Insufficient GPU memory or unexpected GPU process')")), encoding="utf-8")
+    journal = arm / "search.jsonl"
+
+    def charge(attempt):
+        return json.dumps(dict(event="evaluation_started", attempt_id=attempt)) + "\n"
+
+    journal.write_text(charge(1) + charge(2), encoding="utf-8")
+
+    next_plan = dict(original, started_at=start + 100, inputs=original["inputs"].copy())
+    assert runner._prepare_h1_retry(next_plan, tmp_path) == original["hard_deadline"]
+    assert next_plan["started_at"] == start
+    assert next_plan["prior_paid_attempts"] == 2 and next_plan["paid_attempts_per_arm"] == 23
+    assert next_plan["inputs"]["retry_journal"] == runner.sha(journal)
+
+    journal.write_text(charge(1) + charge(2) + charge(3), encoding="utf-8")
+    with pytest.raises(ValueError, match="two prior paid attempts"):
+        runner._prepare_h1_retry(original, tmp_path)
