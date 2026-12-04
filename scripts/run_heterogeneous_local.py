@@ -157,6 +157,15 @@ def _run_child(plan_path, out, *, deadline, batch=None, window=None):
             counters.close()
 
 
+def _gpu_blocked(gpu, original_pids, owned_pids, *, allow_background_contexts):
+    active_compute = {int(name.split("_")[1]) for name in gpu["compute"]}
+    if gpu["free_bytes"] < 2 * GIB or active_compute - owned_pids:
+        return True
+    return not allow_background_contexts and any(
+        pid not in owned_pids and (pid not in original_pids or birth != original_pids[pid])
+        for pid, birth in gpu["pid_births"].items())
+
+
 def _observe_child(plan_path, plan, out, counters, *, uuid, deadline, batch, window):
     out.mkdir()
     worker_deadline = deadline - (300. if plan["stage"] in {"pilot", "search", *PARETO_STAGES} else 5.)
@@ -165,6 +174,8 @@ def _observe_child(plan_path, plan, out, counters, *, uuid, deadline, batch, win
                        gpu_utilization_limit_pct=plan.get("gpu_utilization_limit_pct", 10))
     publish(out / "preflight.json", before)
     original_pids = before[-1]["gpu"]["pid_births"] if uuid else {}
+    allow_background_contexts = (plan["stage"] == "pareto_search_h1"
+                                 and plan.get("allow_background_gpu_contexts") is True)
     command = [sys.executable, str(Path(__file__).resolve()), "--worker", str(plan_path), "--job", str(out)]
     if batch is not None:
         command.extend(("--batch", str(batch), "--window", str(window)))
@@ -211,10 +222,8 @@ def _observe_child(plan_path, plan, out, counters, *, uuid, deadline, batch, win
                         raise MemoryError("Available RAM or disk dropped below the local floor")
                     if gpu:
                         live.update(tree.pids())
-                        active_compute = {int(name.split("_")[1]) for name in gpu["compute"]}
-                        changed = {pid for pid, birth in gpu["pid_births"].items()
-                                   if pid not in original_pids or birth != original_pids[pid]}
-                        if gpu["free_bytes"] < 2 * GIB or (active_compute | changed) - live:
+                        if _gpu_blocked(gpu, original_pids, live,
+                                        allow_background_contexts=allow_background_contexts):
                             raise RuntimeError("Insufficient GPU memory or unexpected GPU process")
                     last_gpu = now
                 time.sleep(.12)
@@ -327,6 +336,8 @@ def launch(args):
         raise ValueError("CPU timing uses an explicit CPU-only process")
     if args.ignore_gpu_utilization and args.stage not in GPU_STAGES - TIMING_STAGES:
         raise ValueError("Ignoring GPU utilization is limited to recovery and search")
+    if args.allow_background_gpu_contexts and args.stage != "pareto_search_h1":
+        raise ValueError("Allowing new background GPU contexts is limited to H1 quality and storage search")
     window_seconds = WINDOWS[args.stage]
     if args.q_only_seconds is not None:
         if (args.stage != "q_only" or args.continue_admission_from is not None
@@ -358,6 +369,7 @@ def launch(args):
         _prior_context(Path(filenames["pilot"]))
     plan = dict(schema="fedcore-heterogeneous-local-v1", stage=args.stage, uuid=args.uuid,
                 gpu_utilization_limit_pct=None if args.ignore_gpu_utilization else 10,
+                allow_background_gpu_contexts=args.allow_background_gpu_contexts,
                 source_revision=subprocess.check_output(("git","rev-parse","HEAD"), cwd=ROOT, text=True).strip(),
                 source_files=_source_files(args.stage), hard_deadline=deadline, started_at=start, **filenames)
     plan["inputs"] = {name: sha(plan[name]) for name in ("pilot", "search", "noise", "exact_table") if plan[name]}
@@ -434,10 +446,7 @@ def _continue_admission(plan, previous):
     return deadline
 
 
-def _prepare_h1_retry(plan, previous):
-    """Spend the rest of the original H1 window on four equally bounded searches."""
-    from fedcore.experiments.heterogeneous_search_comparison import PAID_ATTEMPTS, SEEDS
-
+def _interrupted_h1_run(plan, previous):
     previous = previous.resolve(strict=True)
     work = previous / "work"
     plan_path = previous / "plan.json"
@@ -445,7 +454,7 @@ def _prepare_h1_retry(plan, previous):
     original = json.loads(plan_path.read_text(encoding="utf-8"))
     stopped = json.loads(supervisor_path.read_text(encoding="utf-8"))
     stage = "pareto_search_h1"
-    if (plan["stage"] != stage or original["stage"] != stage or "retry_plan" in original
+    if (plan["stage"] != stage or original["stage"] != stage or original.get("allow_background_gpu_contexts", False)
             or any(original[key] != plan[key] for key in
                    ("uuid", "checkpoint", "pilot", "data_root", "exact_table", "gpu_utilization_limit_pct"))
             or any(original["inputs"].get(key) != digest for key, digest in plan["inputs"].items())
@@ -460,14 +469,40 @@ def _prepare_h1_retry(plan, previous):
     journal, = journals
     events = [json.loads(row) for row in journal.read_text(encoding="utf-8").splitlines()]
     charges = [row["attempt_id"] for row in events if row["event"] == "evaluation_started"]
-    if charges != [1, 2]:
-        raise ValueError("The authorized H1 retry requires exactly two prior paid attempts")
+    if not charges or charges != list(range(1, len(charges) + 1)):
+        raise ValueError("The interrupted H1 journal must contain contiguous paid attempts")
+    return original, len(charges), {"retry_plan": plan_path, "retry_supervisor": supervisor_path, "retry_journal": journal}
+
+
+def _prepare_h1_retry(plan, previous):
+    """Spend the rest of the original H1 window on four equally bounded searches."""
+    from fedcore.experiments.heterogeneous_search_comparison import PAID_ATTEMPTS, POPULATION, SEEDS
+
+    original, paid, evidence = _interrupted_h1_run(plan, previous)
+    if "retry_plan" in original:
+        if plan.get("allow_background_gpu_contexts") is not True:
+            raise ValueError("The second H1 continuation requires the background context policy")
+        earlier, earlier_paid, earlier_evidence = _interrupted_h1_run(plan, Path(original["retry_plan"]).parent)
+        if ("retry_plan" in earlier or original["prior_paid_attempts"] != earlier_paid or earlier_paid != 2
+                or original["hard_deadline"] != earlier["hard_deadline"]
+                or original["started_at"] != earlier["started_at"]
+                or any(Path(original[key]) != path or original["inputs"].get(key) != sha(path)
+                       for key, path in earlier_evidence.items())
+                or paid > original["paid_attempts_per_arm"]):
+            raise ValueError("The two interrupted H1 launches must preserve their sealed charges and deadline")
+        paid += earlier_paid
+        evidence.update({"earlier_" + key: path for key, path in earlier_evidence.items()})
+    elif paid != 2:
+        raise ValueError("The first H1 retry requires exactly two prior paid attempts")
     deadline = original["hard_deadline"]
     require_time(deadline, reserve=300.)
     arm_count = 2 * len(SEEDS)
-    plan.update(hard_deadline=deadline, started_at=original["started_at"], prior_paid_attempts=len(charges),
-                paid_attempts_per_arm=(arm_count * PAID_ATTEMPTS - len(charges)) // arm_count)
-    for key, path in (("retry_plan", plan_path), ("retry_supervisor", supervisor_path), ("retry_journal", journal)):
+    per_arm = (arm_count * PAID_ATTEMPTS - paid) // arm_count
+    if per_arm <= POPULATION:
+        raise ValueError("The remaining H1 budget must fund variation after the common start")
+    plan.update(hard_deadline=deadline, started_at=original["started_at"], prior_paid_attempts=paid,
+                paid_attempts_per_arm=per_arm)
+    for key, path in evidence.items():
         plan[key] = str(path)
         plan["inputs"][key] = sha(path)
     return deadline
@@ -501,6 +536,8 @@ def main():
     parser.add_argument("--retry-h1-from")
     parser.add_argument("--ignore-gpu-utilization", action="store_true",
                         help="Remove the GPU utilization cap for recovery and search admission")
+    parser.add_argument("--allow-background-gpu-contexts", action="store_true",
+                        help="Allow new desktop GPU contexts in H1 while guarding active compute and VRAM")
     parser.add_argument("--q-only-seconds", type=int, help="Shorter bound for a new Q-only window")
     for name in ("batch", "window"):
         parser.add_argument("--" + name, type=int)

@@ -97,7 +97,19 @@ def test_h1_continues_only_before_worker_start_and_keeps_original_deadline(tmp_p
         runner._continue_admission(dict(original, started_at=start + 40), tmp_path)
 
 
-def test_h1_retry_debits_interrupted_attempts_from_four_equal_budgets(tmp_path):
+def _write_interrupted_h1_run(path, plan, paid):
+    arm = path / "work" / "101-homogeneous"
+    arm.mkdir(parents=True)
+    (path / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+    (arm.parent / "supervisor.json").write_text(json.dumps(dict(status="failed", owned_gone=True,
+        failure="RuntimeError('Insufficient GPU memory or unexpected GPU process')")), encoding="utf-8")
+    journal = arm / "search.jsonl"
+    journal.write_text("".join(json.dumps(dict(event="evaluation_started", attempt_id=attempt)) + "\n"
+                               for attempt in range(1, paid + 1)), encoding="utf-8")
+    return journal
+
+
+def test_h1_retries_debit_both_interrupted_launches_from_equal_budgets(tmp_path):
     from scripts import run_heterogeneous_local as runner
 
     stage = "pareto_search_h1"
@@ -105,24 +117,45 @@ def test_h1_retry_debits_interrupted_attempts_from_four_equal_budgets(tmp_path):
     original = dict(stage=stage, started_at=start, hard_deadline=start + runner.WINDOWS[stage],
                     uuid="gpu", checkpoint="m0", pilot="pilot", data_root="data", exact_table="table",
                     gpu_utilization_limit_pct=None, inputs={"pilot": "pilot-sha", "exact_table": "table-sha"})
-    (tmp_path / "plan.json").write_text(json.dumps(original), encoding="utf-8")
-    arm = tmp_path / "work" / "101-homogeneous"
-    arm.mkdir(parents=True)
-    (arm.parent / "supervisor.json").write_text(json.dumps(dict(status="failed", owned_gone=True,
-        failure="RuntimeError('Insufficient GPU memory or unexpected GPU process')")), encoding="utf-8")
-    journal = arm / "search.jsonl"
-
-    def charge(attempt):
-        return json.dumps(dict(event="evaluation_started", attempt_id=attempt)) + "\n"
-
-    journal.write_text(charge(1) + charge(2), encoding="utf-8")
+    first = tmp_path / "first"
+    journal = _write_interrupted_h1_run(first, original, 2)
 
     next_plan = dict(original, started_at=start + 100, inputs=original["inputs"].copy())
-    assert runner._prepare_h1_retry(next_plan, tmp_path) == original["hard_deadline"]
+    assert runner._prepare_h1_retry(next_plan, first) == original["hard_deadline"]
     assert next_plan["started_at"] == start
     assert next_plan["prior_paid_attempts"] == 2 and next_plan["paid_attempts_per_arm"] == 23
     assert next_plan["inputs"]["retry_journal"] == runner.sha(journal)
 
-    journal.write_text(charge(1) + charge(2) + charge(3), encoding="utf-8")
-    with pytest.raises(ValueError, match="two prior paid attempts"):
-        runner._prepare_h1_retry(original, tmp_path)
+    second = tmp_path / "second"
+    second_journal = _write_interrupted_h1_run(second, next_plan, 7)
+    proposed = dict(original, started_at=start + 200, allow_background_gpu_contexts=True)
+    final = dict(proposed, inputs=original["inputs"].copy())
+    assert runner._prepare_h1_retry(final, second) == original["hard_deadline"]
+    assert final["started_at"] == start
+    assert final["prior_paid_attempts"] == 9 and final["paid_attempts_per_arm"] == 21
+    assert final["inputs"]["retry_journal"] == runner.sha(second_journal)
+    assert final["inputs"]["earlier_retry_journal"] == runner.sha(journal)
+
+    with pytest.raises(ValueError, match="requires the background context policy"):
+        runner._prepare_h1_retry(original, second)
+    with journal.open("a", encoding="utf-8") as stream:
+        stream.write('{"event":"completed"}\n')
+    with pytest.raises(ValueError, match="preserve their sealed charges"):
+        runner._prepare_h1_retry(proposed, second)
+
+
+@pytest.mark.parametrize(("tolerant", "free_gib", "context", "compute", "blocked"), [
+    (False, 12, {9: 2}, {}, True),
+    (False, 12, {2: 3}, {}, True),
+    (True, 12, {9: 2}, {}, False),
+    (True, 12, {2: 3}, {}, False),
+    (True, 12, {9: 2}, {"pid_9_engtype_Compute": 1}, True),
+    (True, 12, {9: 2}, {"pid_10_engtype_Cuda": 1}, False),
+    (True, 1, {9: 2}, {}, True),
+])
+def test_h1_tolerates_new_contexts_without_skipping_active_compute_or_memory(
+        tolerant, free_gib, context, compute, blocked):
+    from scripts import run_heterogeneous_local as runner
+
+    gpu = {"free_bytes": free_gib * runner.GIB, "pid_births": context, "compute": compute}
+    assert runner._gpu_blocked(gpu, {2: 2}, {10}, allow_background_contexts=tolerant) is blocked
