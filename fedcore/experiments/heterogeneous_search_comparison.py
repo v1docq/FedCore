@@ -13,7 +13,7 @@ from fedcore.algorithm.heterogeneous.cv import (
 )
 from fedcore.algorithm.heterogeneous.policy import SearchArm
 from fedcore.algorithm.heterogeneous.search import (
-    common_initial, homogeneous_catalog_size, homogeneous_genotypes, run_search,
+    common_initial, homogeneous_catalog_size, homogeneous_genotypes, recipe_family, run_search,
 )
 from fedcore.algorithm.low_rank.grammar_execution import CallbackFailure, ResourceFailure, StructuralInvalid
 from fedcore.algorithm.low_rank.grammar_search import GrammarFitness, GrammarSearchConfig
@@ -31,6 +31,7 @@ ARM_FINALIZATION_SECONDS = 30.
 REQUEST_FINALIZATION_SECONDS = 10.
 SEEDS = (101, 211)
 STORAGE_PERCENTS = (16, 20, 25)
+H1_INITIAL_RECIPES = ("uniform_SVD_Q", "uniform_P_SVD_Q")
 EXACT_BLOCKS = ("layer1.0", "layer2.1")
 OBJECTIVES = SearchObjectives((SearchObjective("cross_entropy", "nat/sample"),
                               SearchObjective("package_bytes", "bytes")))
@@ -388,6 +389,30 @@ def _arm_status(result, *, census, catalog):
     return "time_limited" if reason == "time_budget" else "incomplete"
 
 
+def _h1_starting_recipes(space, pilot_rows):
+    from .heterogeneous_pilot import fixed_genotypes
+
+    fixed = fixed_genotypes(space, H1_INITIAL_RECIPES)
+    workflows = {}
+    for name, genotype in fixed.items():
+        workflow = compile_genotype(genotype, space)
+        if (len({recipe_family(gene.recipe) for gene in genotype.genes}) != 1
+                or isinstance(workflow, ValidationFailure)
+                or workflow.fingerprint != pilot_rows[name]["workflow"]):
+            raise ValueError(f"H1 starting recipe differs from the admitted pilot: {name}")
+        workflows[name] = workflow.fingerprint
+    return tuple(fixed.values()), workflows
+
+
+def _h1_shared_initial(space, population, seed, fixed):
+    if len(fixed) > population or len(set(fixed)) != len(fixed):
+        raise ValueError("H1 requires distinct fixed recipes within the shared population")
+    sampled = common_initial(space, population, seed, homogeneous_only=True)
+    # Sampling population entries leaves enough distinct entries after removing at most len(fixed).
+    extra = tuple(item for item in sampled if item not in fixed)
+    return (*fixed, *extra[:population - len(fixed)])
+
+
 def run_local_comparison(cv, output, pilot_path, deadline, comparison):
     """Run one guarded local package using the existing recovery and heldout loaders."""
     from fedcore.algorithm.heterogeneous.backend import inspect_deployment_files
@@ -413,6 +438,7 @@ def run_local_comparison(cv, output, pilot_path, deadline, comparison):
     if catalog is not None and catalog < 1:
         raise ValueError("The fixed G1 catalog has no homogeneous family across all scopes")
     population = min(POPULATION, catalog) if catalog is not None else POPULATION
+    fixed_initial, starting_workflows = _h1_starting_recipes(cv.space, pilot["rows"]) if catalog is not None else ((), {})
     out = Path(output)
     publish(out / "comparison-plan.json", dict(comparison=comparison.value, seeds=SEEDS,
         paid_attempts=PAID_ATTEMPTS, proposal_limit=PROPOSALS, arm_seconds=ARM_SECONDS,
@@ -421,7 +447,8 @@ def run_local_comparison(cv, output, pilot_path, deadline, comparison):
         population=population, arms=[dict(name=run.name, parent_selection="SPEA2", survivor_update=run.survival.update)
                                      for run in runs], homogeneous_catalog_size=catalog,
         scales=scales, reference=reference, storage_caps=limits, baseline=baseline_row, control=control_row,
-        pilot_sha256=sha(pilot_path), objective_profile=OBJECTIVES.describe(), fitness_context=quality_context))
+        pilot_sha256=sha(pilot_path), objective_profile=OBJECTIVES.describe(), fitness_context=quality_context,
+        **({"starting_recipe_workflows": starting_workflows} if fixed_initial else {})))
     results, finalists = [], {"dense": control_row}
     fixed_rows = [(name, pilot["rows"][name]) for name in RECIPES
                   if quality_ok(pilot["rows"][name]["quality"], control_row["quality"])]
@@ -434,7 +461,8 @@ def run_local_comparison(cv, output, pilot_path, deadline, comparison):
             _check_artifact(row, pilot_root=pilot_path.parent)
             finalists[f"fixed-{percent}"] = row
     for position, seed in enumerate(SEEDS):
-        prefix = common_initial(cv.space, population, seed, homogeneous_only=comparison is Comparison.H1)
+        prefix = (_h1_shared_initial(cv.space, population, seed, fixed_initial) if fixed_initial
+                  else common_initial(cv.space, population, seed))
         publish(out / f"prefix-{seed}.json", [genotype_payload(item) for item in prefix])
         for run in (runs if position == 0 else runs[::-1]):
             name = f"{seed}-{run.name}"

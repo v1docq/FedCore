@@ -119,7 +119,7 @@ def preflight(path, uuid, counters, deadline, *, samples=30, gpu_utilization_lim
     raise RuntimeError("Local window did not get three consecutive quiet resource samples")
 
 
-def _source_files():
+def _source_files(stage=None):
     paths = (
         "scripts/run_heterogeneous_local.py", "fedcore/experiments/quantization_pilot_guard.py",
         "fedcore/experiments/compression_search_cpu_observation.py",
@@ -131,11 +131,13 @@ def _source_files():
         "fedcore/algorithm/low_rank/grammar_search.py", "fedcore/algorithm/low_rank/search_selection.py",
         "fedcore/experiments/heterogeneous_search_comparison.py", "fedcore/algorithm/heterogeneous/selection.py",
     )
+    if stage == "pareto_search_h1":
+        paths += ("fedcore/experiments/heterogeneous_pilot.py",)
     return {name: sha(ROOT / name) for name in paths}
 
 
 def _verify_source(receipt):
-    if receipt["source_files"] != _source_files():
+    if receipt["source_files"] != _source_files(receipt["stage"]):
         raise ValueError("Local executor source changed")
     if sha(receipt["checkpoint"]) != MODEL_SHA:
         raise ValueError("Frozen ResNet18 checkpoint changed")
@@ -356,7 +358,7 @@ def launch(args):
     plan = dict(schema="fedcore-heterogeneous-local-v1", stage=args.stage, uuid=args.uuid,
                 gpu_utilization_limit_pct=None if args.ignore_gpu_utilization else 10,
                 source_revision=subprocess.check_output(("git","rev-parse","HEAD"), cwd=ROOT, text=True).strip(),
-                source_files=_source_files(), hard_deadline=deadline, started_at=start, **filenames)
+                source_files=_source_files(args.stage), hard_deadline=deadline, started_at=start, **filenames)
     plan["inputs"] = {name: sha(plan[name]) for name in ("pilot", "search", "noise", "exact_table") if plan[name]}
     if args.resume_pilot_from:
         if args.stage != "pilot":
