@@ -89,12 +89,15 @@ def test_new_roles_partition_and_stratify_training_only():
 
 
 @pytest.mark.parametrize("seed", [101, 211])
-def test_h2_real_golem_has_equal_common_start_and_all_paid_stages(seed):
+@pytest.mark.parametrize(("count", "boundaries", "stages_e2"), [
+    (24, (13, 20), {"explore": 5, "joint": 7, "refine": 4}),
+    (20, (12, 17), {"explore": 4, "joint": 5, "refine": 3}),
+])
+def test_h2_real_golem_has_equal_common_start_and_all_paid_stages(seed, count, boundaries, stages_e2):
     space = metadata_space(tuple(default_alternatives()))
     prefix = common_initial(space, 8, seed)
-    boundaries = paid_phase_boundaries(24, 8)
-    assert boundaries == (13, 20)
-    config = GrammarSearchConfig(seed=seed, population_size=8, generations=64, max_evaluations=24,
+    assert paid_phase_boundaries(count, 8) == boundaries
+    config = GrammarSearchConfig(seed=seed, population_size=8, generations=64, max_evaluations=count,
         max_proposals=240, max_seconds=90, paid_batch_boundaries=boundaries,
         stagnation_timeout_minutes=H2_STAGNATION_TIMEOUT_MINUTES)
 
@@ -110,18 +113,18 @@ def test_h2_real_golem_has_equal_common_start_and_all_paid_stages(seed):
         paid = [row for row in trace if row["event"] == "evaluation_started"]
         terminal = [row for row in trace if row["event"] == "evaluated"]
         assert result["stop_reason"] == "evaluation_budget" and result["parent_selection"] == "SPEA2"
-        assert len(paid) == len(terminal) == len({row["canonical_attempt_key"] for row in paid}) == 24
+        assert len(paid) == len(terminal) == len({row["canonical_attempt_key"] for row in paid}) == count
         assert any(row.get("operator") == "grammar_crossover" for row in trace)
         starting = [row["canonical_attempt_key"] for row in paid[:8]]
         shared = starting if shared is None else shared
         assert starting == shared
-        evidence = h2_phase_evidence(trace, arm)
+        evidence = h2_phase_evidence(trace, arm, paid_attempts=count)
         assert evidence["mismatched"] == []
         stages = Counter()
         for item in evidence["paid"]:
             stages[item["stage"]] += item["count"]
-        assert stages == {SearchArm.BASIC: {"fixed_basic": 16}, SearchArm.EXTENDED: {"fixed_extended": 16},
-                          SearchArm.STAGED: {"explore": 5, "joint": 7, "refine": 4}}[arm]
+        assert stages == {SearchArm.BASIC: {"fixed_basic": count - 8}, SearchArm.EXTENDED: {"fixed_extended": count - 8},
+                          SearchArm.STAGED: stages_e2}[arm]
 
 
 def test_h2_reproduction_chunks_count_actual_charges_and_keep_full_crossover():

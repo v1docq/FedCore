@@ -468,10 +468,13 @@ def launch(args):
         plan["inputs"]["selection"] = sha(plan["selection"])
     if args.continue_admission_from:
         deadline = _continue_admission(plan, Path(args.continue_admission_from))
-    if args.retry_h1_from:
-        if args.continue_admission_from or args.resume_pilot_from:
-            raise ValueError("An H1 retry has its own preceding numerical run")
-        deadline = _prepare_h1_retry(plan, Path(args.retry_h1_from))
+    if args.retry_h1_from or args.retry_h2_from:
+        if args.continue_admission_from or args.resume_pilot_from or args.retry_h1_from and args.retry_h2_from:
+            raise ValueError("A retry must point to a single preceding numerical run")
+        if args.retry_h2_from:
+            deadline = _prepare_h2_retry(plan, Path(args.retry_h2_from))
+        else:
+            deadline = _prepare_h1_retry(plan, Path(args.retry_h1_from))
     _verify_source(plan)
     root.mkdir()
     plan_path = root / "plan.json"
@@ -594,6 +597,46 @@ def _prepare_h1_retry(plan, previous):
     return deadline
 
 
+def _prepare_h2_retry(plan, previous):
+    """Preserve the interrupted panel's costs and close a fresh equal-budget panel."""
+    from fedcore.algorithm.heterogeneous.policy import SearchArm
+    from fedcore.experiments.heterogeneous_search_comparison import PAID_ATTEMPTS, SEEDS
+
+    previous = previous.resolve(strict=True)
+    work = previous / "work"
+    sources = {"retry_plan": previous / "plan.json", "retry_supervisor": work / "supervisor.json",
+               "retry_journal": work / f"{SEEDS[0]}-E0" / "search.jsonl"}
+    original = json.loads(sources["retry_plan"].read_text(encoding="utf-8"))
+    supervisor = json.loads(sources["retry_supervisor"].read_text(encoding="utf-8"))
+    stage = "pareto_search_h2"
+    identity = ("uuid", "checkpoint", "pilot", "data_root", "exact_table", "gpu_utilization_limit_pct",
+                "allow_background_gpu_contexts", "gpu_observer", "inputs")
+    if (plan["stage"] != stage or original["stage"] != stage or "retry_plan" in original
+            or any(plan[key] != original[key] for key in identity)
+            or supervisor["status"] != "failed" or supervisor["owned_gone"] is not True
+            or supervisor["failure"] != "RuntimeError('Resource observation gap exceeded two seconds')"
+            or supervisor["observation_gap_seconds"] <= 2.
+            or not math.isclose(original["hard_deadline"] - original["started_at"], WINDOWS[stage])
+            or plan["started_at"] < original["started_at"]
+            or list(work.glob("*-*/search.jsonl")) != [sources["retry_journal"]]):
+        raise ValueError("The H2 retry needs the original interrupted first arm, deadline and hardware policy")
+    events = [json.loads(line) for line in sources["retry_journal"].read_text(encoding="utf-8").splitlines()]
+    charges, terminal = ([item["attempt_id"] for item in events if item["event"] == event]
+                         for event in ("evaluation_started", "evaluated"))
+    if charges != list(range(1, 24)) or terminal != list(range(1, 23)):
+        raise ValueError("The authorized H2 retry requires exactly 23 prior charges and 22 terminal rows")
+    deadline = original["hard_deadline"]
+    require_time(deadline, reserve=300.)
+    arms = len(SEEDS) * len(SearchArm)
+    per_arm = (arms * PAID_ATTEMPTS - len(charges)) // arms
+    plan.update(hard_deadline=deadline, started_at=original["started_at"], prior_paid_attempts=len(charges),
+                paid_attempts_per_arm=per_arm)
+    for key, path in sources.items():
+        plan[key] = str(path)
+        plan["inputs"][key] = sha(path)
+    return deadline
+
+
 def _run_stage(stage, plan_path, root, deadline):
     if stage not in TIMING_STAGES:
         result = _run_child(plan_path, root / "work", deadline=deadline)
@@ -620,6 +663,7 @@ def main():
     parser.add_argument("--resume-pilot-from")
     parser.add_argument("--continue-admission-from")
     parser.add_argument("--retry-h1-from")
+    parser.add_argument("--retry-h2-from")
     parser.add_argument("--ignore-gpu-utilization", action="store_true",
                         help="Remove the GPU utilization cap for recovery and search admission")
     parser.add_argument("--allow-background-gpu-contexts", action="store_true",

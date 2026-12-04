@@ -445,8 +445,8 @@ def run_local_comparison(cv, output, pilot_path, deadline, comparison, *, paid_a
 
     runs = comparison_runs(comparison)
     if (type(paid_attempts) is not int or not POPULATION < paid_attempts <= PAID_ATTEMPTS
-            or comparison is not Comparison.H1 and paid_attempts != PAID_ATTEMPTS):
-        raise ValueError("Only H1 permits a reduced paid budget above the population size")
+            or comparison is Comparison.SURVIVAL and paid_attempts != PAID_ATTEMPTS):
+        raise ValueError("A reduced H1/H2 paid budget must exceed the shared population size")
     pilot_path = Path(pilot_path)
     pilot = _pilot(cv, pilot_path)
     baseline_row, control_row = (pilot["rows"][name] for name in ("S0", "dense_recovery"))

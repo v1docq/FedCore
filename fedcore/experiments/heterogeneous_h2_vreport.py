@@ -17,14 +17,15 @@ SCHEMA = "heterogeneous_h2_vreport_v1"
 MAX_PACKAGES = len(SEEDS) * len(SearchArm) * len(STORAGE_PERCENTS) + 3
 
 
-def _verify_arm(folder, arm, saved, wanted_start, deadline, *, profile, baseline, control, control_quality, caps):
+def _verify_arm(folder, arm, saved, wanted_start, deadline, *, paid_attempts, profile, baseline, control,
+                control_quality, caps):
     journal = folder / "search.jsonl"
     trace = [json.loads(line) for line in journal.read_text(encoding="utf-8").splitlines()]
-    rows = _matched_prefix(journal, PAID_ATTEMPTS)
-    phases = h2_phase_evidence(trace, arm)
+    rows = _matched_prefix(journal, paid_attempts)
+    phases = h2_phase_evidence(trace, arm, paid_attempts=paid_attempts)
     if (saved["status"] != "complete" or saved["stop_reason"] != "evaluation_budget"
-            or saved["charged_attempts"] != PAID_ATTEMPTS or phases["mismatched"]
-            or sum(row["event"] == "evaluation_started" for row in trace) != PAID_ATTEMPTS
+            or saved["charged_attempts"] != paid_attempts or phases["mismatched"]
+            or sum(row["event"] == "evaluation_started" for row in trace) != paid_attempts
             or phases != saved["mutation_phases"] or any(not row["completed_within_deadline"] for row in rows)):
         raise ValueError(f"H2 arm did not complete its matched paid budget: {folder}")
     first = rows[:POPULATION]
@@ -77,10 +78,16 @@ def evaluate_h2_report(archive, archive_sha256, data_root, output, deadline):
         raise ValueError("The H2 search receipt changed before Vreport")
     result, supervisor = _read(result_path), _read(work / "supervisor.json")
     vsearch = ROLES_SHA256 + ":Vsearch"
+    paid_attempts = plan["paid_attempts"]
+    prior = launch.get("prior_paid_attempts", 0)
+    if (paid_attempts, prior) not in {(PAID_ATTEMPTS, 0), (20, 23)} or (
+            prior and (launch["paid_attempts_per_arm"] != paid_attempts or any(
+                sha(Path(launch[key])) != launch["inputs"][key] for key in ("retry_plan", "retry_supervisor", "retry_journal")))):
+        raise ValueError("H2 archive does not match an authorized paid budget")
     if (plan["comparison"] != "pareto_search_h2" or launch["stage"] != plan["comparison"]
             or plan["fitness_context"] != vsearch or plan["report_stage"] != "separate_cpu"
-            or plan["paid_attempts"] != PAID_ATTEMPTS or plan["population"] != POPULATION
-            or tuple(plan["paid_batch_boundaries"]) != paid_phase_boundaries(PAID_ATTEMPTS, POPULATION)
+            or plan["population"] != POPULATION
+            or tuple(plan["paid_batch_boundaries"]) != paid_phase_boundaries(paid_attempts, POPULATION)
             or plan["stagnation_timeout_minutes"] != H2_STAGNATION_TIMEOUT_MINUTES
             or result["status"] != "completed" or supervisor["status"] != "completed" or supervisor["owned_gone"] is not True
             or (metadata["dataset_sha"], metadata["roles_sha"], metadata["checkpoint_sha"]) != (DATA_SHA256, ROLES_SHA256, MODEL_SHA)):
@@ -114,7 +121,7 @@ def evaluate_h2_report(archive, archive_sha256, data_root, output, deadline):
         for arm in SearchArm:
             name = f"{seed}-{arm.value}"
             started, winners, journal_hashes[name] = _verify_arm(work / name, arm, searches[seed, arm.value],
-                initial, deadline, profile=profile, baseline=baseline, control=control,
+                initial, deadline, paid_attempts=paid_attempts, profile=profile, baseline=baseline, control=control,
                 control_quality=control_quality, caps=plan["storage_caps"])
             signatures.append(started)
             if [winner["limit_bytes"] for winner in winners] != plan["storage_caps"]:
@@ -134,7 +141,8 @@ def evaluate_h2_report(archive, archive_sha256, data_root, output, deadline):
     packages, aliases = _canonical_packages(slots, work, pilot.parent, deadline)
     cpu_seal = output / "selection.json"
     publish(cpu_seal, dict(schema=SCHEMA, archive_sha256=archive_sha256, source_seal_sha256=sha(seal),
-        roles_sha256=ROLES_SHA256, journal_sha256=journal_hashes, slots=aliases, packages=packages))
+        paid_attempts_per_arm=paid_attempts, prior_paid_attempts=prior, roles_sha256=ROLES_SHA256,
+        journal_sha256=journal_hashes, slots=aliases, packages=packages))
     data = CifarTrainingData(data_root, split_seed=20261102, train_integrity_only=True)
     if (data.fingerprint, data.roles.sha256, len(data.roles.report)) != (DATA_SHA256, ROLES_SHA256, ROWS):
         raise ValueError("CIFAR-10 Vreport differs from the frozen H2 roles")
