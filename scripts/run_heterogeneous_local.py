@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from threading import Thread
 import time
 
 
@@ -47,6 +48,62 @@ def gpu_snapshot(uuid):
                 temperature_c=int(temperature), clock_mhz=int(clock), power_state=power_state, pids=pids)
 
 
+class NvmlSnapshot:
+    """Use the driver directly so background-context monitoring need not spawn nvidia-smi."""
+
+    def __init__(self, uuid):
+        import pynvml as nvml
+
+        nvml.nvmlInit()
+        try:
+            handle = nvml.nvmlDeviceGetHandleByUUID(uuid)
+            actual = nvml.nvmlDeviceGetUUID(handle)
+            name = nvml.nvmlDeviceGetName(handle)
+            if actual.lower() != uuid.lower() or "RTX 4080" not in name:
+                raise ValueError("This profile is restricted to the declared local RTX 4080")
+            self.identity = dict(uuid=actual, name=name, driver=nvml.nvmlSystemGetDriverVersion())
+        except BaseException:
+            nvml.nvmlShutdown()
+            raise
+        self.nvml, self.handle = nvml, handle
+        self.pending = None
+
+    def sample(self, uuid):
+        if uuid.lower() != self.identity["uuid"].lower():
+            raise ValueError("The GPU UUID changed during resource observation")
+        rows, errors = [], []
+
+        def read():
+            try:
+                rows.append(self._read())
+            except Exception as error:
+                errors.append(error)
+
+        self.pending = Thread(target=read, daemon=True)
+        self.pending.start()
+        self.pending.join(timeout=1.)
+        if self.pending.is_alive():
+            raise RuntimeError("NVML observation timed out")
+        if errors:
+            raise errors[0]
+        row, = rows
+        return row
+
+    def _read(self):
+        nvml, handle = self.nvml, self.handle
+        memory = nvml.nvmlDeviceGetMemoryInfo(handle)
+        return dict(self.identity, total_bytes=memory.total, free_bytes=memory.free,
+                    utilization=nvml.nvmlDeviceGetUtilizationRates(handle).gpu,
+                    temperature_c=nvml.nvmlDeviceGetTemperature(handle, nvml.NVML_TEMPERATURE_GPU),
+                    clock_mhz=nvml.nvmlDeviceGetClockInfo(handle, nvml.NVML_CLOCK_SM),
+                    power_state=f"P{nvml.nvmlDeviceGetPerformanceState(handle)}",
+                    pids=sorted({process.pid for process in nvml.nvmlDeviceGetComputeRunningProcesses(handle)}))
+
+    def close(self):
+        if self.pending is None or not self.pending.is_alive():
+            self.nvml.nvmlShutdown()
+
+
 class ComputeCounters:
     def __init__(self):
         import win32pdh as pdh
@@ -83,10 +140,10 @@ def _process_births(pids):
     return result
 
 
-def _resources(path, uuid, counters):
+def _resources(path, uuid, counters, snapshot=gpu_snapshot):
     import psutil
     system = Path(os.environ["SystemDrive"] + os.sep)
-    gpu = gpu_snapshot(uuid) if uuid else None
+    gpu = snapshot(uuid) if uuid else None
     if gpu is not None:
         gpu.update(compute=counters.active(), pid_births=_process_births(gpu["pids"]))
     return dict(at=time.perf_counter(), ram_free=psutil.virtual_memory().available,
@@ -95,13 +152,13 @@ def _resources(path, uuid, counters):
                 gpu=gpu)
 
 
-def preflight(path, uuid, counters, deadline, *, samples=30, gpu_utilization_limit_pct=10):
+def preflight(path, uuid, counters, deadline, *, samples=30, gpu_utilization_limit_pct=10, snapshot=gpu_snapshot):
     import psutil
     quiet = []
     for _ in range(samples):
         require_time(deadline)
         cpu = psutil.cpu_percent(interval=.3)
-        row = _resources(path, uuid, counters)
+        row = _resources(path, uuid, counters, snapshot)
         gpu = row["gpu"]
         row["cpu_pct"] = cpu
         gpu_above_limit = (gpu is not None and gpu_utilization_limit_pct is not None
@@ -150,11 +207,19 @@ def _run_child(plan_path, out, *, deadline, batch=None, window=None):
     plan = json.loads(plan_path.read_text(encoding="utf-8"))
     uuid = plan["uuid"] if plan["stage"] in GPU_STAGES else None
     counters = ComputeCounters() if uuid else None
+    nvml = None
     try:
-        return _observe_child(plan_path, plan, out, counters, uuid=uuid, deadline=deadline, batch=batch, window=window)
+        if plan.get("gpu_observer") == "nvml":
+            nvml = NvmlSnapshot(uuid)
+        return _observe_child(plan_path, plan, out, counters, uuid=uuid, deadline=deadline, batch=batch, window=window,
+                              snapshot=nvml.sample if nvml else gpu_snapshot)
     finally:
-        if counters:
-            counters.close()
+        try:
+            if nvml:
+                nvml.close()
+        finally:
+            if counters:
+                counters.close()
 
 
 def _gpu_blocked(gpu, original_pids, owned_pids, *, allow_background_contexts):
@@ -166,12 +231,12 @@ def _gpu_blocked(gpu, original_pids, owned_pids, *, allow_background_contexts):
         for pid, birth in gpu["pid_births"].items())
 
 
-def _observe_child(plan_path, plan, out, counters, *, uuid, deadline, batch, window):
+def _observe_child(plan_path, plan, out, counters, *, uuid, deadline, batch, window, snapshot=gpu_snapshot):
     out.mkdir()
     worker_deadline = deadline - (300. if plan["stage"] in {"pilot", "search", *PARETO_STAGES} else 5.)
     samples = 180 if "admission_plan" in plan else 30
     before = preflight(out, uuid, counters, worker_deadline, samples=samples,
-                       gpu_utilization_limit_pct=plan.get("gpu_utilization_limit_pct", 10))
+                       gpu_utilization_limit_pct=plan.get("gpu_utilization_limit_pct", 10), snapshot=snapshot)
     publish(out / "preflight.json", before)
     original_pids = before[-1]["gpu"]["pid_births"] if uuid else {}
     allow_background_contexts = (plan["stage"] == "pareto_search_h1"
@@ -191,6 +256,7 @@ def _observe_child(plan_path, plan, out, counters, *, uuid, deadline, batch, win
     require_time(worker_deadline)
     with (out / "worker.log").open("xb") as log, (out / "stderr.log").open("xb") as errors:
         tree, status, failure, terminated, gone, returncode = None, "failed", None, False, False, None
+        observation_gap = None
         began = time.perf_counter()
         try:
             tree = OwnedWindowsTree(command, ROOT, log, errors, env=env)
@@ -199,6 +265,7 @@ def _observe_child(plan_path, plan, out, counters, *, uuid, deadline, batch, win
                 require_time(worker_deadline)
                 now = time.perf_counter()
                 if now - last_snapshot > 2:
+                    observation_gap = now - last_snapshot
                     raise RuntimeError("Resource observation gap exceeded two seconds")
                 members = tree.capture()
                 rss = sum(row["rss_bytes"] for row in members)
@@ -215,7 +282,7 @@ def _observe_child(plan_path, plan, out, counters, *, uuid, deadline, batch, win
                     if marker.is_file():
                         require_time(active["deadline"])
                 if now - last_gpu >= .75:
-                    row = _resources(out, uuid, counters)
+                    row = _resources(out, uuid, counters, snapshot)
                     gpu = row["gpu"]
                     append(out / "resources.jsonl", rss=rss, members=members, **row)
                     if row["ram_free"] < 6*GIB or row["system_free"] < 15*GIB or row["data_free"] < 50*GIB:
@@ -250,7 +317,7 @@ def _observe_child(plan_path, plan, out, counters, *, uuid, deadline, batch, win
                     tree.close()
             publish(out / "supervisor.json", dict(status=status, failure=failure, returncode=returncode,
                 owned_gone=gone, elapsed=time.perf_counter()-began, terminated=terminated,
-                peak_sampled_rss=locals().get("peak")))
+                peak_sampled_rss=locals().get("peak"), observation_gap_seconds=observation_gap))
         if status != "completed" or not gone:
             raise RuntimeError(f"Local worker stopped: {failure}. Evidence: {out}")
     return json.loads((out / "result.json").read_text(encoding="utf-8"))
@@ -370,6 +437,7 @@ def launch(args):
     plan = dict(schema="fedcore-heterogeneous-local-v1", stage=args.stage, uuid=args.uuid,
                 gpu_utilization_limit_pct=None if args.ignore_gpu_utilization else 10,
                 allow_background_gpu_contexts=args.allow_background_gpu_contexts,
+                gpu_observer="nvml" if args.allow_background_gpu_contexts else "nvidia-smi",
                 source_revision=subprocess.check_output(("git","rev-parse","HEAD"), cwd=ROOT, text=True).strip(),
                 source_files=_source_files(args.stage), hard_deadline=deadline, started_at=start, **filenames)
     plan["inputs"] = {name: sha(plan[name]) for name in ("pilot", "search", "noise", "exact_table") if plan[name]}
@@ -454,12 +522,15 @@ def _interrupted_h1_run(plan, previous):
     original = json.loads(plan_path.read_text(encoding="utf-8"))
     stopped = json.loads(supervisor_path.read_text(encoding="utf-8"))
     stage = "pareto_search_h1"
-    if (plan["stage"] != stage or original["stage"] != stage or original.get("allow_background_gpu_contexts", False)
+    context_tolerant = original.get("allow_background_gpu_contexts") is True
+    expected_failure = ("RuntimeError('Resource observation gap exceeded two seconds')" if context_tolerant
+                        else "RuntimeError('Insufficient GPU memory or unexpected GPU process')")
+    if (plan["stage"] != stage or original["stage"] != stage or original.get("gpu_observer") == "nvml"
             or any(original[key] != plan[key] for key in
                    ("uuid", "checkpoint", "pilot", "data_root", "exact_table", "gpu_utilization_limit_pct"))
             or any(original["inputs"].get(key) != digest for key, digest in plan["inputs"].items())
             or stopped["status"] != "failed" or stopped["owned_gone"] is not True
-            or stopped["failure"] != "RuntimeError('Insufficient GPU memory or unexpected GPU process')"
+            or stopped["failure"] != expected_failure
             or not math.isclose(original["hard_deadline"] - original["started_at"], WINDOWS[stage])
             or plan["started_at"] < original["started_at"]):
         raise ValueError("An H1 retry requires the original interrupted operating window and data")
@@ -479,24 +550,36 @@ def _prepare_h1_retry(plan, previous):
     from fedcore.experiments.heterogeneous_search_comparison import PAID_ATTEMPTS, POPULATION, SEEDS
 
     original, paid, evidence = _interrupted_h1_run(plan, previous)
-    if "retry_plan" in original:
+    history = [(original, paid)]
+    parent = original
+    for label in ("earlier_", "earliest_"):
+        if "retry_plan" not in parent:
+            break
         if plan.get("allow_background_gpu_contexts") is not True:
-            raise ValueError("The second H1 continuation requires the background context policy")
-        earlier, earlier_paid, earlier_evidence = _interrupted_h1_run(plan, Path(original["retry_plan"]).parent)
-        if ("retry_plan" in earlier or original["prior_paid_attempts"] != earlier_paid or earlier_paid != 2
-                or original["hard_deadline"] != earlier["hard_deadline"]
-                or original["started_at"] != earlier["started_at"]
-                or any(Path(original[key]) != path or original["inputs"].get(key) != sha(path)
-                       for key, path in earlier_evidence.items())
-                or paid > original["paid_attempts_per_arm"]):
-            raise ValueError("The two interrupted H1 launches must preserve their sealed charges and deadline")
-        paid += earlier_paid
-        evidence.update({"earlier_" + key: path for key, path in earlier_evidence.items()})
-    elif paid != 2:
-        raise ValueError("The first H1 retry requires exactly two prior paid attempts")
+            raise ValueError("An additional H1 continuation requires the background context policy")
+        ancestor, charged, ancestor_evidence = _interrupted_h1_run(plan, Path(parent["retry_plan"]).parent)
+        if (parent["hard_deadline"] != ancestor["hard_deadline"]
+                or parent["started_at"] != ancestor["started_at"]
+                or any(Path(parent[key]) != path or parent["inputs"].get(key) != sha(path)
+                       for key, path in ancestor_evidence.items())):
+            raise ValueError("Interrupted H1 launches must preserve their sealed charges and deadline")
+        history.append((ancestor, charged))
+        evidence.update({label + key: path for key, path in ancestor_evidence.items()})
+        parent = ancestor
+
+    paid = 0
+    arm_count = 2 * len(SEEDS)
+    for run, charges in reversed(history):
+        if paid == 0:
+            if "retry_plan" in run or charges != 2:
+                raise ValueError("The first H1 retry requires exactly two prior paid attempts")
+        elif (run["prior_paid_attempts"] != paid
+              or run["paid_attempts_per_arm"] != (arm_count * PAID_ATTEMPTS - paid) // arm_count
+              or charges > run["paid_attempts_per_arm"]):
+            raise ValueError("Interrupted H1 launches must preserve their sealed charges and deadline")
+        paid += charges
     deadline = original["hard_deadline"]
     require_time(deadline, reserve=300.)
-    arm_count = 2 * len(SEEDS)
     per_arm = (arm_count * PAID_ATTEMPTS - paid) // arm_count
     if per_arm <= POPULATION:
         raise ValueError("The remaining H1 budget must fund variation after the common start")

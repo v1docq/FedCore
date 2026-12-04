@@ -101,8 +101,11 @@ def _write_interrupted_h1_run(path, plan, paid):
     arm = path / "work" / "101-homogeneous"
     arm.mkdir(parents=True)
     (path / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+    failure = ("RuntimeError('Resource observation gap exceeded two seconds')"
+               if plan.get("allow_background_gpu_contexts") else
+               "RuntimeError('Insufficient GPU memory or unexpected GPU process')")
     (arm.parent / "supervisor.json").write_text(json.dumps(dict(status="failed", owned_gone=True,
-        failure="RuntimeError('Insufficient GPU memory or unexpected GPU process')")), encoding="utf-8")
+        failure=failure)), encoding="utf-8")
     journal = arm / "search.jsonl"
     journal.write_text("".join(json.dumps(dict(event="evaluation_started", attempt_id=attempt)) + "\n"
                                for attempt in range(1, paid + 1)), encoding="utf-8")
@@ -136,6 +139,14 @@ def test_h1_retries_debit_both_interrupted_launches_from_equal_budgets(tmp_path)
     assert final["inputs"]["retry_journal"] == runner.sha(second_journal)
     assert final["inputs"]["earlier_retry_journal"] == runner.sha(journal)
 
+    third = tmp_path / "third"
+    third_journal = _write_interrupted_h1_run(third, final, 7)
+    with_nvml = dict(proposed, gpu_observer="nvml", inputs=original["inputs"].copy())
+    assert runner._prepare_h1_retry(with_nvml, third) == original["hard_deadline"]
+    assert with_nvml["prior_paid_attempts"] == 16 and with_nvml["paid_attempts_per_arm"] == 20
+    assert with_nvml["inputs"]["retry_journal"] == runner.sha(third_journal)
+    assert with_nvml["inputs"]["earliest_retry_journal"] == runner.sha(journal)
+
     with pytest.raises(ValueError, match="requires the background context policy"):
         runner._prepare_h1_retry(original, second)
     with journal.open("a", encoding="utf-8") as stream:
@@ -159,3 +170,27 @@ def test_h1_tolerates_new_contexts_without_skipping_active_compute_or_memory(
 
     gpu = {"free_bytes": free_gib * runner.GIB, "pid_births": context, "compute": compute}
     assert runner._gpu_blocked(gpu, {2: 2}, {10}, allow_background_contexts=tolerant) is blocked
+
+
+def test_h1_nvml_timeout_cannot_block_the_supervisor_on_driver_cleanup(monkeypatch):
+    from threading import Event
+    from types import SimpleNamespace
+
+    from scripts import run_heterogeneous_local as runner
+
+    release = Event()
+    shutdown = []
+    sensor = object.__new__(runner.NvmlSnapshot)
+    sensor.identity = {"uuid": "GPU-test"}
+    sensor.nvml = SimpleNamespace(nvmlShutdown=lambda: shutdown.append(True))
+    monkeypatch.setattr(sensor, "_read", release.wait)
+    try:
+        with pytest.raises(RuntimeError, match="NVML observation timed out"):
+            sensor.sample("gpu-test")
+        sensor.close()
+        assert shutdown == []
+    finally:
+        release.set()
+        sensor.pending.join(timeout=1.)
+    sensor.close()
+    assert shutdown == [True]
