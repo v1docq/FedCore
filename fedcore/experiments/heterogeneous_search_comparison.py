@@ -1,4 +1,5 @@
 """Bounded local comparisons of survivor policies, recipe families, and mutations."""
+from collections import Counter
 from dataclasses import dataclass, replace
 from enum import Enum
 from itertools import product
@@ -11,7 +12,7 @@ from fedcore.algorithm.heterogeneous.contracts import fingerprint
 from fedcore.algorithm.heterogeneous.cv import (
     HeterogeneousGene, HeterogeneousGenotype, compile_genotype, genotype_payload, validate_space,
 )
-from fedcore.algorithm.heterogeneous.policy import SearchArm
+from fedcore.algorithm.heterogeneous.policy import SearchArm, paid_phase_boundaries, policy_for
 from fedcore.algorithm.heterogeneous.search import (
     common_initial, homogeneous_catalog_size, homogeneous_genotypes, recipe_family, run_search,
 )
@@ -29,6 +30,7 @@ PROPOSALS = 240
 ARM_SECONDS = 3000.
 ARM_FINALIZATION_SECONDS = 30.
 REQUEST_FINALIZATION_SECONDS = 10.
+H2_STAGNATION_TIMEOUT_MINUTES = 60.
 SEEDS = (101, 211)
 STORAGE_PERCENTS = (16, 20, 25)
 H1_INITIAL_RECIPES = ("uniform_SVD_Q", "uniform_P_SVD_Q")
@@ -413,6 +415,28 @@ def _h1_shared_initial(space, population, seed, fixed):
     return (*fixed, *extra[:population - len(fixed)])
 
 
+def h2_phase_evidence(trace, arm, *, paid_attempts=PAID_ATTEMPTS):
+    mutations = {row["proposal_id"]: row for row in trace
+                 if row["event"] == "variation" and row.get("operator") == "grammar_mutation"}
+    proposed = Counter((row["mutation_details"]["stage"], row["kind"]) for row in mutations.values())
+    paid, mismatched = Counter(), []
+    for event in trace:
+        if event["event"] != "evaluation_started" or event["attempt_id"] <= POPULATION:
+            continue
+        attempt = event["attempt_id"]
+        expected = policy_for(arm, charged=attempt - 1, maximum=paid_attempts, initial=POPULATION).stage
+        mutation = mutations.get(event["proposal_id"])
+        stage, kind = (mutation["mutation_details"]["stage"], mutation["kind"]) if mutation else ("unattributed", "none")
+        paid[stage, kind] += 1
+        if stage != expected:
+            mismatched.append(dict(attempt=attempt, stage=stage, expected=expected))
+
+    def counts(counter):
+        return [dict(stage=stage, action=action, count=count) for (stage, action), count in sorted(counter.items())]
+
+    return dict(proposed=counts(proposed), paid=counts(paid), mismatched=mismatched)
+
+
 def run_local_comparison(cv, output, pilot_path, deadline, comparison, *, paid_attempts=PAID_ATTEMPTS):
     """Run one guarded local package using the existing recovery and heldout loaders."""
     from fedcore.algorithm.heterogeneous.backend import inspect_deployment_files
@@ -442,6 +466,8 @@ def run_local_comparison(cv, output, pilot_path, deadline, comparison, *, paid_a
         raise ValueError("The fixed G1 catalog has no homogeneous family across all scopes")
     population = min(POPULATION, catalog) if catalog is not None else POPULATION
     fixed_initial, starting_workflows = _h1_starting_recipes(cv.space, pilot["rows"]) if catalog is not None else ((), {})
+    h2 = comparison is Comparison.H2
+    batch_boundaries = paid_phase_boundaries(paid_attempts, population) if h2 else ()
     out = Path(output)
     publish(out / "comparison-plan.json", dict(comparison=comparison.value, seeds=SEEDS,
         paid_attempts=paid_attempts, proposal_limit=PROPOSALS, arm_seconds=ARM_SECONDS,
@@ -451,7 +477,9 @@ def run_local_comparison(cv, output, pilot_path, deadline, comparison, *, paid_a
                                      for run in runs], homogeneous_catalog_size=catalog,
         scales=scales, reference=reference, storage_caps=limits, baseline=baseline_row, control=control_row,
         pilot_sha256=sha(pilot_path), objective_profile=OBJECTIVES.describe(), fitness_context=quality_context,
-        **({"starting_recipe_workflows": starting_workflows} if fixed_initial else {})))
+        **({"starting_recipe_workflows": starting_workflows} if fixed_initial else {}),
+        **({"paid_batch_boundaries": batch_boundaries, "stagnation_timeout_minutes": H2_STAGNATION_TIMEOUT_MINUTES,
+            "crossover_probability": 1., "report_stage": "separate_cpu"} if h2 else {})))
     results, finalists = [], {"dense": control_row}
     fixed_rows = [(name, pilot["rows"][name]) for name in RECIPES
                   if quality_ok(pilot["rows"][name]["quality"], control_row["quality"])]
@@ -506,12 +534,17 @@ def run_local_comparison(cv, output, pilot_path, deadline, comparison, *, paid_a
                 else:
                     config = GrammarSearchConfig(seed=seed, population_size=population, generations=64,
                         max_evaluations=paid_attempts, max_seconds=ARM_SECONDS, max_proposals=PROPOSALS,
-                        mutation_only=comparison is Comparison.H1)
+                        mutation_only=comparison is Comparison.H1, paid_batch_boundaries=batch_boundaries,
+                        stagnation_timeout_minutes=H2_STAGNATION_TIMEOUT_MINUTES if h2 else None)
                     result = run_search(cv.space, config, evaluate, arm=run.arm, fitness_context=quality_context,
                         initial_genotypes=prefix, absolute_deadline=arm_end, trace_callback=emit, phase_callback=log_phase,
                         survivor_selection=run.survival, homogeneous_only=run.homogeneous, objectives=OBJECTIVES)
             charged = result["charged_evaluations"]
             status = _arm_status(result, census=census, catalog=catalog, paid_attempts=paid_attempts)
+            phases_h2 = h2_phase_evidence(result["trace"], run.arm, paid_attempts=paid_attempts) if h2 else None
+            if h2 and (phases_h2["mismatched"] or any(not row["completed_within_deadline"]
+                    for row in result["trace"] if row["event"] == "evaluated")):
+                status = "incomplete"
             progress = compare_progress(result, started_at=started, arm_deadline=arm_end, scales=scales,
                                         reference=reference, limits=limits)
             phases_path = work / "phases.jsonl"
@@ -525,6 +558,8 @@ def run_local_comparison(cv, output, pilot_path, deadline, comparison, *, paid_a
                        phases_seconds={phase: math.fsum(item["completed_at"] - item["started_at"]
                                                       for item in phases if item["phase"] == phase)
                                        for phase in ("parent_selection", "survivor_selection", "candidate_evaluation")})
+            if h2:
+                row["mutation_phases"] = phases_h2
             if status in ("complete", "exhaustive", "time_limited"):
                 candidates, by_identity = [], {}
                 for event in result["trace"]:
@@ -554,7 +589,7 @@ def run_local_comparison(cv, output, pilot_path, deadline, comparison, *, paid_a
     summary = dict(comparison=comparison.value, searches=results, pairs=comparisons, selection_sha256=sha(seal),
                    status=panel_status)
     publish(out / "comparison-vsearch.json", summary)
-    if panel_status in ("completed", "completed_by_time"):
+    if not h2 and panel_status in ("completed", "completed_by_time"):
         summary["vreport"] = report_sealed(cv, seal, deadline,
             max_finalists=1 + len(limits) + len(runs) * len(SEEDS) * len(limits))
     return summary

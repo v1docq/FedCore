@@ -25,6 +25,7 @@ MIB = 1024**2
 PARETO_STAGES = {"pareto_search_exact", "pareto_search_survival", "pareto_search_h1", "pareto_search_h2"}
 GPU_STAGES = {"noise", "pilot", "q_only", "search", "gpu_timing", *PARETO_STAGES}
 TIMING_STAGES = {"noise", "cpu_timing", "gpu_timing"}
+BACKGROUND_CONTEXT_STAGES = {"pareto_search_h1", "pareto_search_h2"}
 
 
 def _nvidia_query(uuid, query):
@@ -190,6 +191,8 @@ def _source_files(stage=None):
     )
     if stage == "pareto_search_h1":
         paths += ("fedcore/experiments/heterogeneous_pilot.py",)
+    elif stage == "pareto_search_h2":
+        paths += ("fedcore/interfaces/fedcore_optimizer.py", "fedcore/interfaces/fedcore_dispatcher.py")
     return {name: sha(ROOT / name) for name in paths}
 
 
@@ -239,7 +242,7 @@ def _observe_child(plan_path, plan, out, counters, *, uuid, deadline, batch, win
                        gpu_utilization_limit_pct=plan.get("gpu_utilization_limit_pct", 10), snapshot=snapshot)
     publish(out / "preflight.json", before)
     original_pids = before[-1]["gpu"]["pid_births"] if uuid else {}
-    allow_background_contexts = (plan["stage"] == "pareto_search_h1"
+    allow_background_contexts = (plan["stage"] in BACKGROUND_CONTEXT_STAGES
                                  and plan.get("allow_background_gpu_contexts") is True)
     command = [sys.executable, str(Path(__file__).resolve()), "--worker", str(plan_path), "--job", str(out)]
     if batch is not None:
@@ -403,8 +406,8 @@ def launch(args):
         raise ValueError("CPU timing uses an explicit CPU-only process")
     if args.ignore_gpu_utilization and args.stage not in GPU_STAGES - TIMING_STAGES:
         raise ValueError("Ignoring GPU utilization is limited to recovery and search")
-    if args.allow_background_gpu_contexts and args.stage != "pareto_search_h1":
-        raise ValueError("Allowing new background GPU contexts is limited to H1 quality and storage search")
+    if args.allow_background_gpu_contexts and args.stage not in BACKGROUND_CONTEXT_STAGES:
+        raise ValueError("Allowing new background GPU contexts is limited to H1/H2 quality and storage search")
     window_seconds = WINDOWS[args.stage]
     if args.q_only_seconds is not None:
         if (args.stage != "q_only" or args.continue_admission_from is not None
@@ -620,7 +623,7 @@ def main():
     parser.add_argument("--ignore-gpu-utilization", action="store_true",
                         help="Remove the GPU utilization cap for recovery and search admission")
     parser.add_argument("--allow-background-gpu-contexts", action="store_true",
-                        help="Allow new desktop GPU contexts in H1 while guarding active compute and VRAM")
+                        help="Allow new desktop GPU contexts in H1/H2 while guarding active compute and VRAM")
     parser.add_argument("--q-only-seconds", type=int, help="Shorter bound for a new Q-only window")
     for name in ("batch", "window"):
         parser.add_argument("--" + name, type=int)

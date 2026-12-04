@@ -26,14 +26,14 @@ def _read(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _matched_prefix(journal):
+def _matched_prefix(journal, count=COUNT):
     """Use paid attempts, preserving order and requiring a terminal row for each."""
     events = [json.loads(line) for line in journal.read_text(encoding="utf-8").splitlines()]
-    starts, finishes = ([row for row in events if row["event"] == event and row["attempt_id"] <= COUNT]
+    starts, finishes = ([row for row in events if row["event"] == event and row["attempt_id"] <= count]
                         for event in ("evaluation_started", "evaluated"))
     keys = ("attempt_id", "canonical_attempt_key", "genotype")
-    if (any([row["attempt_id"] for row in rows] != list(range(1, COUNT + 1)) for rows in (starts, finishes))
-            or len({row["canonical_attempt_key"] for row in starts}) != COUNT
+    if (any([row["attempt_id"] for row in rows] != list(range(1, count + 1)) for rows in (starts, finishes))
+            or len({row["canonical_attempt_key"] for row in starts}) != count
             or any(any(a[key] != b[key] for key in keys) for a, b in zip(starts, finishes))):
         raise ValueError(f"H1 archive has an incomplete or inconsistent paid prefix: {journal}")
     return finishes

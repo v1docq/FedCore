@@ -1,7 +1,7 @@
 """Closed grammar operators wired into the existing FedcoreEvoOptimizer.
 
-GOLEM owns reproduction, selection, inheritance and stopping. This adapter only
-encodes choices, compiles proposals, charges attempts and calls heldout fitness.
+GOLEM owns selection, inheritance and stopping. The adapter encodes choices,
+compiles proposals and charges attempts. H2 can bound evaluation chunks within reproduction.
 """
 from __future__ import annotations
 
@@ -41,6 +41,8 @@ class GrammarSearchConfig:
     max_seconds: float = 60.0
     mutation_only: bool = False
     max_proposals: int | None = None
+    paid_batch_boundaries: tuple[int, ...] = ()
+    stagnation_timeout_minutes: float | None = None
 
     def __post_init__(self):
         for key in ("seed", "population_size", "generations", "max_evaluations"):
@@ -51,6 +53,13 @@ class GrammarSearchConfig:
             raise ValueError("Finite positive wall-time and explicit mutation_only are required")
         if self.max_proposals is not None and (type(self.max_proposals) is not int or self.max_proposals < 1):
             raise ValueError("max_proposals must be None or a positive integer")
+        boundaries = self.paid_batch_boundaries
+        if (type(boundaries) is not tuple or any(type(n) is not int or not self.population_size < n < self.max_evaluations
+                for n in boundaries) or boundaries != tuple(sorted(set(boundaries)))):
+            raise ValueError("Paid batch boundaries must be strictly ordered inside the variation budget")
+        if self.stagnation_timeout_minutes is not None and (not _finite(self.stagnation_timeout_minutes)
+                or self.stagnation_timeout_minutes <= 0):
+            raise ValueError("Use a finite positive GOLEM stagnation timeout in minutes")
 
 
 @dataclass(frozen=True)
@@ -350,7 +359,7 @@ def run_grammar_search(space, config, evaluate, *, fitness_context, initial_geno
         child = adapter.normalize(child, space)
         if isinstance(child, ValidationFailure):
             raise ValueError("Invalid closed-grammar mutation")
-        emit("variation", operator="grammar_mutation", kind=kind_name,
+        emit("variation", operator="grammar_mutation", proposal_id=number, kind=kind_name,
              parent=adapter.payload(parent), child=adapter.payload(child), mutation_details=details)
         return proposal(child, "grammar_mutation", [_solution_id(parent, adapter)], number,
                         operator_started=operator_started, kind=kind_name)
@@ -502,15 +511,26 @@ def run_grammar_search(space, config, evaluate, *, fitness_context, initial_geno
         if remaining_seconds <= 0:
             budget.stopped_by = "time_budget"
             raise _BudgetStop()
+        stagnation = ({"early_stopping_timeout": config.stagnation_timeout_minutes}
+                      if config.stagnation_timeout_minutes is not None else {})
         requirements = GraphRequirements(num_of_generations=config.generations,
             timeout=timedelta(seconds=remaining_seconds), n_jobs=1, show_progress=False,
             keep_history=True, history_dir=None, agent_dir=None, max_depth=1, min_arity=0,
-            max_arity=0, early_stopping_iterations=config.generations)
+            max_arity=0, early_stopping_iterations=config.generations, **stagnation)
         generation = GraphGenerationParams(adapter=IdentityAdapter(),
             rules_for_constraint=(lambda graph: not isinstance(checked_graph(graph), ValidationFailure),),
             available_node_types=["compression_genotype"])
         optimizer = FedcoreEvoOptimizer(objective, graphs, requirements, generation, parameters,
             compression_grammar_profile=True)
+        if config.paid_batch_boundaries:
+            def batch_limit():
+                if exhausted():
+                    return 0
+                endpoint = next((end for end in config.paid_batch_boundaries if end > budget.attempts),
+                                config.max_evaluations)
+                return endpoint - budget.attempts
+
+            optimizer.limit_reproduction_batches(batch_limit)
         if phase_callback is not None and hasattr(optimizer, "reproducer"):
             select_parents = optimizer.reproducer.selection
             inherit = optimizer.inheritance

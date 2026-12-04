@@ -85,3 +85,21 @@ def test_vreport_validates_seal_and_only_scores_unique_cpu_packages(tmp_path, mo
     result = json.loads((tmp_path / "result.json").read_text(encoding="utf-8"))
     assert reads == [tmp_path]
     assert len(result["packages"]) == report.PACKAGES and result["slots"]["repeated-cap"] == slots["0"]
+
+
+def test_h2_vreport_deduplicates_distinct_paths_and_keeps_empty_slots(tmp_path, monkeypatch):
+    from fedcore.experiments import heterogeneous_h2_vreport as h2
+
+    seen = []
+
+    def open_package(row, root):
+        seen.append((row["manifest"], root))
+        return DeploymentFiles(row["manifest"], "onnxruntime", row["manifest_sha"], "onnx-sha", 100, 99)
+
+    monkeypatch.setattr(h2, "_package", open_package)
+    item = dict(manifest="copy-a", manifest_sha="manifest-sha", bytes=100, quality={"cross_entropy": .2})
+    slots = {"fixed-16": item, "101-E0-16": dict(item, manifest="copy-b"), "211-E2-16": None}
+    packages, aliases = h2._canonical_packages(slots, tmp_path / "search", tmp_path / "pilot", time.perf_counter() + 10)
+    assert h2.MAX_PACKAGES == 21
+    assert len(packages) == 1 and aliases == {"fixed-16": "manifest-sha", "101-E0-16": "manifest-sha", "211-E2-16": None}
+    assert seen == [("copy-a", tmp_path / "pilot"), ("copy-b", tmp_path / "search")]
