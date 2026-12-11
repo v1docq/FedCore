@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 import time
 
@@ -73,3 +74,32 @@ def test_copy_preserves_deployment_and_anchors_it_to_new_root(tmp_path, monkeypa
     assert path.is_relative_to(new) and path.read_bytes() == manifest.read_bytes()
     assert (path.parent / "model.onnx").read_bytes() == (package / "model.onnx").read_bytes()
     assert copied["S0"]["prior_receipt_sha"] == sha(cycle / "receipt.json")
+
+
+@pytest.mark.parametrize(("limit", "free_gib", "compute", "accepted"), [
+    (10, 14, {}, False),
+    (None, 14, {}, True),
+    (None, 11, {}, False),
+    (None, 14, {"pid_17_compute": 1.0}, False),
+])
+def test_gpu_utilization_override_preserves_memory_and_compute_admission(
+        tmp_path, monkeypatch, limit, free_gib, compute, accepted):
+    import psutil
+    from scripts import run_heterogeneous_local as runner
+
+    def resources(*args):
+        return dict(ram_free=16 * runner.GIB, system_free=25 * runner.GIB, data_free=180 * runner.GIB,
+                    gpu=dict(utilization=42, free_bytes=free_gib * runner.GIB, compute=compute))
+
+    monkeypatch.setattr(psutil, "cpu_percent", lambda **kwargs: 5)
+    monkeypatch.setattr(runner, "_resources", resources)
+    monkeypatch.setattr(runner.time, "sleep", lambda duration: None)
+    options = dict(samples=3, gpu_utilization_limit_pct=limit)
+    if accepted:
+        assert len(runner.preflight(tmp_path, "gpu", None, time.perf_counter() + 1, **options)) == 3
+    else:
+        with pytest.raises(RuntimeError, match="three consecutive"):
+            runner.preflight(tmp_path, "gpu", None, time.perf_counter() + 1, **options)
+    samples = [json.loads(row) for row in (tmp_path / "preflight.jsonl").read_text().splitlines()]
+    assert [row["quiet_count"] for row in samples] == ([1, 2, 3] if accepted else [0, 0, 0])
+    assert all(row["gpu"]["utilization"] == 42 for row in samples)
