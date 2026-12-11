@@ -183,6 +183,34 @@ def test_h1_uses_common_catalog_and_keeps_the_homogeneous_constraint_in_variatio
     assert {run.survival for run in comparison.comparison_runs(comparison.Comparison.H2)} == {SurvivorSelection.LEGACY}
 
 
+def test_h1_forces_pilot_recipes_into_the_shared_start_without_growing_the_budget(monkeypatch):
+    choices = (BlockRecipe(), BlockRecipe(rank=1, ptq=True), BlockRecipe(rank=2, ptq=True),
+               BlockRecipe(keep_channels=1, rank=1, ptq=True))
+    space = _space(monkeypatch)
+    space.domains = tuple(HeterogeneousDomain(domain.path, choices) for domain in space.domains)
+    monkeypatch.setattr(comparison, "compile_genotype", lambda genotype, space: SimpleNamespace(
+        fingerprint=fingerprint(genotype_payload(genotype))))
+    catalog = list(homogeneous_genotypes(space))
+    expected = (next(g for g in catalog if all(gene.recipe == choices[2] for gene in g.genes)),
+                next(g for g in catalog if all(gene.recipe == choices[3] for gene in g.genes)))
+    pilot_rows = {name: {"workflow": fingerprint(genotype_payload(item))}
+                  for name, item in zip(comparison.H1_INITIAL_RECIPES, expected)}
+
+    fixed, workflows = comparison._h1_starting_recipes(space, pilot_rows)
+    assert fixed == expected
+    assert workflows == {name: row["workflow"] for name, row in pilot_rows.items()}
+    # This sample contains both anchors, so filling must skip their duplicates.
+    monkeypatch.setattr(comparison, "common_initial", lambda space, population, seed, *, homogeneous_only:
+                        (*reversed(fixed), next(g for g in catalog if g not in fixed)))
+    shared = comparison._h1_shared_initial(space, 3, 101, fixed)
+    assert shared[:2] == fixed
+    assert set(shared).issubset(catalog) and len(set(shared)) == len(shared) == 3
+
+    pilot_rows[comparison.H1_INITIAL_RECIPES[0]]["workflow"] = "different-recipe"
+    with pytest.raises(ValueError, match="differs from the admitted pilot"):
+        comparison._h1_starting_recipes(space, pilot_rows)
+
+
 def test_progress_distinguishes_a_paid_late_attempt_and_application_caps():
     def row(attempt, ended, values, *, accepted=True, timely=True):
         return dict(event="evaluated", outcome="GrammarFitness", started_at=ended - 2, ended_at=ended,

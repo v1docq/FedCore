@@ -13,7 +13,7 @@ from fedcore.algorithm.heterogeneous.cv import (
 )
 from fedcore.algorithm.heterogeneous.policy import SearchArm
 from fedcore.algorithm.heterogeneous.search import (
-    common_initial, homogeneous_catalog_size, homogeneous_genotypes, run_search,
+    common_initial, homogeneous_catalog_size, homogeneous_genotypes, recipe_family, run_search,
 )
 from fedcore.algorithm.low_rank.grammar_execution import CallbackFailure, ResourceFailure, StructuralInvalid
 from fedcore.algorithm.low_rank.grammar_search import GrammarFitness, GrammarSearchConfig
@@ -31,6 +31,7 @@ ARM_FINALIZATION_SECONDS = 30.
 REQUEST_FINALIZATION_SECONDS = 10.
 SEEDS = (101, 211)
 STORAGE_PERCENTS = (16, 20, 25)
+H1_INITIAL_RECIPES = ("uniform_SVD_Q", "uniform_P_SVD_Q")
 EXACT_BLOCKS = ("layer1.0", "layer2.1")
 OBJECTIVES = SearchObjectives((SearchObjective("cross_entropy", "nat/sample"),
                               SearchObjective("package_bytes", "bytes")))
@@ -372,7 +373,7 @@ def _comparison_pairs(comparison, searches):
     return pairs
 
 
-def _arm_status(result, *, census, catalog):
+def _arm_status(result, *, census, catalog, paid_attempts):
     if result["status"] not in ("succeeded", "no_valid_fitness"):
         return "incomplete"
     infrastructure_failure = any(
@@ -383,18 +384,45 @@ def _arm_status(result, *, census, catalog):
     reason, charged = result["stop_reason"], result["charged_evaluations"]
     if census and reason == "catalog_exhausted" and charged == catalog:
         return "exhaustive"
-    if not census and reason == "evaluation_budget" and charged == PAID_ATTEMPTS:
+    if not census and reason == "evaluation_budget" and charged == paid_attempts:
         return "complete"
     return "time_limited" if reason == "time_budget" else "incomplete"
 
 
-def run_local_comparison(cv, output, pilot_path, deadline, comparison):
+def _h1_starting_recipes(space, pilot_rows):
+    from .heterogeneous_pilot import fixed_genotypes
+
+    fixed = fixed_genotypes(space, H1_INITIAL_RECIPES)
+    workflows = {}
+    for name, genotype in fixed.items():
+        workflow = compile_genotype(genotype, space)
+        if (len({recipe_family(gene.recipe) for gene in genotype.genes}) != 1
+                or isinstance(workflow, ValidationFailure)
+                or workflow.fingerprint != pilot_rows[name]["workflow"]):
+            raise ValueError(f"H1 starting recipe differs from the admitted pilot: {name}")
+        workflows[name] = workflow.fingerprint
+    return tuple(fixed.values()), workflows
+
+
+def _h1_shared_initial(space, population, seed, fixed):
+    if len(fixed) > population or len(set(fixed)) != len(fixed):
+        raise ValueError("H1 requires distinct fixed recipes within the shared population")
+    sampled = common_initial(space, population, seed, homogeneous_only=True)
+    # Sampling population entries leaves enough distinct entries after removing at most len(fixed).
+    extra = tuple(item for item in sampled if item not in fixed)
+    return (*fixed, *extra[:population - len(fixed)])
+
+
+def run_local_comparison(cv, output, pilot_path, deadline, comparison, *, paid_attempts=PAID_ATTEMPTS):
     """Run one guarded local package using the existing recovery and heldout loaders."""
     from fedcore.algorithm.heterogeneous.backend import inspect_deployment_files
     from fedcore.algorithm.heterogeneous.selection import CandidateMeasurement, ObjectiveProfile, seal_storage_finalists
     from .heterogeneous_local import RECIPES, _check_artifact, quality_ok, report_sealed
 
     runs = comparison_runs(comparison)
+    if (type(paid_attempts) is not int or not POPULATION < paid_attempts <= PAID_ATTEMPTS
+            or comparison is not Comparison.H1 and paid_attempts != PAID_ATTEMPTS):
+        raise ValueError("Only H1 permits a reduced paid budget above the population size")
     pilot_path = Path(pilot_path)
     pilot = _pilot(cv, pilot_path)
     baseline_row, control_row = (pilot["rows"][name] for name in ("S0", "dense_recovery"))
@@ -413,15 +441,17 @@ def run_local_comparison(cv, output, pilot_path, deadline, comparison):
     if catalog is not None and catalog < 1:
         raise ValueError("The fixed G1 catalog has no homogeneous family across all scopes")
     population = min(POPULATION, catalog) if catalog is not None else POPULATION
+    fixed_initial, starting_workflows = _h1_starting_recipes(cv.space, pilot["rows"]) if catalog is not None else ((), {})
     out = Path(output)
     publish(out / "comparison-plan.json", dict(comparison=comparison.value, seeds=SEEDS,
-        paid_attempts=PAID_ATTEMPTS, proposal_limit=PROPOSALS, arm_seconds=ARM_SECONDS,
+        paid_attempts=paid_attempts, proposal_limit=PROPOSALS, arm_seconds=ARM_SECONDS,
         search_seconds=ARM_SECONDS - ARM_FINALIZATION_SECONDS, arm_finalization_seconds=ARM_FINALIZATION_SECONDS,
         request_finalization_seconds=REQUEST_FINALIZATION_SECONDS,
         population=population, arms=[dict(name=run.name, parent_selection="SPEA2", survivor_update=run.survival.update)
                                      for run in runs], homogeneous_catalog_size=catalog,
         scales=scales, reference=reference, storage_caps=limits, baseline=baseline_row, control=control_row,
-        pilot_sha256=sha(pilot_path), objective_profile=OBJECTIVES.describe(), fitness_context=quality_context))
+        pilot_sha256=sha(pilot_path), objective_profile=OBJECTIVES.describe(), fitness_context=quality_context,
+        **({"starting_recipe_workflows": starting_workflows} if fixed_initial else {})))
     results, finalists = [], {"dense": control_row}
     fixed_rows = [(name, pilot["rows"][name]) for name in RECIPES
                   if quality_ok(pilot["rows"][name]["quality"], control_row["quality"])]
@@ -434,7 +464,8 @@ def run_local_comparison(cv, output, pilot_path, deadline, comparison):
             _check_artifact(row, pilot_root=pilot_path.parent)
             finalists[f"fixed-{percent}"] = row
     for position, seed in enumerate(SEEDS):
-        prefix = common_initial(cv.space, population, seed, homogeneous_only=comparison is Comparison.H1)
+        prefix = (_h1_shared_initial(cv.space, population, seed, fixed_initial) if fixed_initial
+                  else common_initial(cv.space, population, seed))
         publish(out / f"prefix-{seed}.json", [genotype_payload(item) for item in prefix])
         for run in (runs if position == 0 else runs[::-1]):
             name = f"{seed}-{run.name}"
@@ -466,7 +497,7 @@ def run_local_comparison(cv, output, pilot_path, deadline, comparison):
                 if row["phase"] in ("parent_selection", "survivor_selection", "candidate_evaluation"):
                     append(work / "phases.jsonl", **row)
 
-            census = run.homogeneous and catalog <= PAID_ATTEMPTS
+            census = run.homogeneous and catalog <= paid_attempts
             with bounded_request(out, name, arm_hard, record="active-arm.json"):
                 if census:
                     prefix_keys = {fingerprint(item) for item in prefix}
@@ -474,13 +505,13 @@ def run_local_comparison(cv, output, pilot_path, deadline, comparison):
                     result = enumerate_catalog((*prefix, *tail), cv.space, evaluate, deadline=arm_end, emit=emit)
                 else:
                     config = GrammarSearchConfig(seed=seed, population_size=population, generations=64,
-                        max_evaluations=PAID_ATTEMPTS, max_seconds=ARM_SECONDS, max_proposals=PROPOSALS,
+                        max_evaluations=paid_attempts, max_seconds=ARM_SECONDS, max_proposals=PROPOSALS,
                         mutation_only=comparison is Comparison.H1)
                     result = run_search(cv.space, config, evaluate, arm=run.arm, fitness_context=quality_context,
                         initial_genotypes=prefix, absolute_deadline=arm_end, trace_callback=emit, phase_callback=log_phase,
                         survivor_selection=run.survival, homogeneous_only=run.homogeneous, objectives=OBJECTIVES)
             charged = result["charged_evaluations"]
-            status = _arm_status(result, census=census, catalog=catalog)
+            status = _arm_status(result, census=census, catalog=catalog, paid_attempts=paid_attempts)
             progress = compare_progress(result, started_at=started, arm_deadline=arm_end, scales=scales,
                                         reference=reference, limits=limits)
             phases_path = work / "phases.jsonl"
