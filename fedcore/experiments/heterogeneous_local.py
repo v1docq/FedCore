@@ -118,7 +118,7 @@ def load_source(checkpoint):
 class LocalCV:
     """Owns the frozen local inputs and delegates numerical work to existing executors."""
 
-    def __init__(self, checkpoint, data_root, deadline):
+    def __init__(self, checkpoint, data_root, deadline, *, frozen_statistics=None):
         from fedcore.algorithm.heterogeneous.backend import BackendSpec
         from fedcore.algorithm.heterogeneous import default_alternatives, prepare_space
         from fedcore.algorithm.low_rank.compression_graph import RuntimeOptions
@@ -129,6 +129,7 @@ class LocalCV:
         from .heterogeneous_runtime import RecoveryConfig, recovery_tape
 
         require_time(deadline)
+        self.frozen_statistics = frozen_statistics
         self.source = load_source(checkpoint)
         self.data = CifarTrainingData(data_root, split_seed=20261102, train_integrity_only=True)
         self.calibration = self.data.calibration_tensor()
@@ -157,7 +158,8 @@ class LocalCV:
         status, details = "failed", {}
         started = time.perf_counter()
         try:
-            result = execute_float_workflow(self.source, self.calibration, workflow)
+            result = execute_float_workflow(self.source, self.calibration, workflow,
+                                            frozen_statistics=self.frozen_statistics)
             if type(result) is not CVWorkflowSuccess:
                 details["failure"] = asdict(result)
                 return result, None
@@ -182,7 +184,8 @@ class LocalCV:
             if snapshot:
                 row["recovered_sha"] = sha(checkpoint)
             if placement is not None:
-                variant = execute_float_workflow(self.source, self.calibration, placement)
+                variant = execute_float_workflow(self.source, self.calibration, placement,
+                                                 frozen_statistics=self.frozen_statistics)
                 if (type(variant) is not CVWorkflowSuccess
                         or workflow.structural_workflow != placement.structural_workflow):
                     raise ValueError("Q/DQ ablation must use the same checked float structure")
