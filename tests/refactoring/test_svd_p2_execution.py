@@ -378,6 +378,28 @@ def test_basis_shared_parameter_identity_and_unique_cost():
     assert all(record["numerics"]["exact_individual_objective"] is False for record in result.evidence["layers"])
 
 
+@pytest.mark.parametrize("mode,gain,scales", [
+    ("equal_moments", 1., ()), ("proportional_moments", 2., (2., 8.)),
+])
+@pytest.mark.parametrize("rows,distortion", [
+    ([[1e-7, 0.], [-1e-7, 0.]], [[0., 1.], [1., 0.]]),
+    ([[1e4, 0.], [0., 1.]], [[1., 0.], [0., 1.025]]),
+])
+def test_basis_exact_modes_reject_distinct_input_moments(mode, gain, scales, rows, distortion):
+    model = nn.Sequential(_layer(2, 2, bias=False), _layer(2, 2, bias=False)).eval()
+    with torch.no_grad():
+        model[0].weight.copy_(gain * torch.eye(2))
+        model[1].weight.copy_(torch.eye(2))
+    inputs = torch.tensor(rows, dtype=torch.float64)
+    spec = BasisSharing(mode, scales)
+    result = transform_method(model, inputs, spec, rank=1, target_paths=("0", "1"))
+    torch.testing.assert_close(result.model(inputs[:1]), model(inputs[:1]), atol=1e-14 * inputs.abs().max().item(), rtol=1e-9)
+    with torch.no_grad():
+        model[0].weight.copy_(gain * torch.tensor(distortion, dtype=torch.float64))
+    with pytest.raises(MethodProfileError, match="Individual moments"):
+        transform_method(model, inputs, spec, rank=1, target_paths=("0", "1"))
+
+
 def test_groupreduce_keeps_tied_head_vocabulary_order_and_map_buffer_cost():
     model, tokens, result = _group_case()
     frequencies = torch.bincount(tokens.flatten(), minlength=6).double()
