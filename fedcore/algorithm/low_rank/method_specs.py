@@ -242,7 +242,7 @@ def method_payload(spec):
 
 
 def parse_method(method, options=None, *, version=1):
-    if type(version) is not int or version != 1 or method not in _METHOD_TYPES:
+    if type(version) is not int or version != 1 or not isinstance(method, str) or method not in _METHOD_TYPES:
         raise MethodSpecError("Unsupported method or method version")
     cls = _METHOD_TYPES[method]
     if options is None:

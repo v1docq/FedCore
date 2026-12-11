@@ -443,8 +443,9 @@ def apply_candidate(model, bundle, protocol, candidate):
         if type(spec) is Bolaco:
             # Explicit group IDs, never silently inferred from task labels.
             groups = parameters.get('group_ids')
-            if groups is None:
-                raise ProtocolError('Bolaco requires explicit calibration group_ids')
+            if not isinstance(groups, list) or not groups or any(
+                    type(group) is not int or not -(2**63) <= group < 2**63 for group in groups):
+                raise ProtocolError('Bolaco requires calibration integer group_ids in the int64 range')
             options['group_labels']=torch.tensor(groups,dtype=torch.long)
         if type(spec) is SVDLLMV5:
             if parameters.get('finetune_epochs',0)!=0 or 'gfm_feature_path' in parameters:

@@ -724,6 +724,12 @@ def _plan_coupled(model, spec, rank, target_paths, peak, rank_ratio, parameter_f
     return None
 
 
+def _moments_match(moment, reference):
+    """Scale down the absolute tolerance for small moments."""
+    scale = float(reference.abs().max())
+    return math.isfinite(scale) and torch.allclose(moment, reference, rtol=1e-9, atol=1e-12 * min(1., scale))
+
+
 def _transform_basis(original, work, calibration, spec, plan, batch_size,
         workspace, peak, reserve, graph_version, checkpoint_id, data_id,
         original_modes, started, parameter_budget,tensor_byte_budget=None):
@@ -745,7 +751,7 @@ def _transform_basis(original, work, calibration, spec, plan, batch_size,
     pooled = sum(moments, torch.zeros_like(moments[0])) / len(moments)
     scales = None
     if spec.metric_mode == 'equal_moments':
-        if any(not torch.allclose(c, moments[0], rtol=1e-9, atol=1e-12) for c in moments[1:]):
+        if any(not _moments_match(c, moments[0]) for c in moments[1:]):
             raise MethodProfileError('Individual moments differ: equal-moment objective is invalid')
         metric = moments[0]
     elif spec.metric_mode == 'proportional_moments':
@@ -753,7 +759,7 @@ def _transform_basis(original, work, calibration, spec, plan, batch_size,
         if len(scales) != len(moments):
             raise MethodProfileError('One metric scale is required per selected consumer')
         metric = moments[0] / scales[0]
-        if any(not torch.allclose(c, metric*s, rtol=1e-9, atol=1e-12) for c, s in zip(moments, scales)):
+        if any(not _moments_match(c, metric * s) for c, s in zip(moments, scales)):
             raise MethodProfileError('Individual moments are not proportional to the declared common metric')
     else:
         metric = pooled

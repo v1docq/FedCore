@@ -44,6 +44,19 @@ def protocol(**overrides):
                               quality_tolerance=1.0, **overrides)
 
 
+@pytest.mark.parametrize("first_id", [-1, -0.5, True, 2**63])
+def test_bolaco_candidate_requires_integer_group_ids(first_id):
+    source = bundle()
+    candidate = CandidateSpec("bolaco", {"rank": 1, "target_paths": ["0"],
+        "finetune_epochs": 0, "group_ids": [first_id, 2, 2, -1] * 3})
+    if type(first_id) is int and first_id == -1:
+        _, evidence = apply_candidate(source.original_model, source, protocol(), candidate)
+        assert evidence["method_transform"]["layers"][0]["numerics"]["group_ids"] == ["-1", "2"]
+    else:
+        with pytest.raises(ProtocolError, match="integer group_ids"):
+            apply_candidate(source.original_model, source, protocol(), candidate)
+
+
 def test_independent_units_partition_determinism_and_conservation():
     ids = tuple(f"sample-{index}" for index in range(20))
     units = tuple(f"client-{index // 2}" for index in range(20))
