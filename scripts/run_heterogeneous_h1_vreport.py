@@ -1,4 +1,4 @@
-"""Run the frozen H1 Vreport stages on Windows without creating a CUDA context."""
+"""Run the frozen local Pareto Vreport stages on CPU under a Windows Job Object."""
 import argparse
 import os
 from pathlib import Path
@@ -8,7 +8,7 @@ import time
 
 
 ROOT = Path(__file__).resolve().parents[1]
-WINDOWS = {"prepare": 600, "report": 900}
+WINDOWS = {"prepare": 600, "report": 900, "h2-report": 900, "h2-replay-check": 180}
 
 
 def _arguments():
@@ -22,7 +22,13 @@ def _arguments():
     report.add_argument("--seal", required=True, type=Path)
     report.add_argument("--seal-sha256", required=True)
     report.add_argument("--data-root", required=True, type=Path)
-    for command in (prepare, report):
+    h2 = commands.add_parser("h2-report")
+    h2.add_argument("--archive", required=True, type=Path)
+    h2.add_argument("--archive-sha256", required=True)
+    h2.add_argument("--data-root", required=True, type=Path)
+    replay = commands.add_parser("h2-replay-check")
+    replay.add_argument("--archive", required=True, type=Path)
+    for command in (prepare, report, h2, replay):
         command.add_argument("--output", required=True, type=Path)
         command.add_argument("--worker-deadline", type=float, help=argparse.SUPPRESS)
     return parser.parse_args()
@@ -30,16 +36,28 @@ def _arguments():
 
 def _worker(args):
     if os.environ.get("CUDA_VISIBLE_DEVICES") != "-1":
-        raise ValueError("The Windows H1 report worker must be launched in the CPU-only environment")
+        raise ValueError("The Windows report worker must be launched in the CPU-only environment")
     from fedcore.experiments.heterogeneous_h1_vreport import evaluate_h1_report, prepare_h1_report
 
     if args.stage == "prepare":
         prepare_h1_report(args.archive, args.archive_sha256, args.source_plan_sha256, args.output, args.worker_deadline)
+    elif args.stage == "h2-replay-check":
+        from fedcore.experiments.heterogeneous_h2_resume import verify_h2_replay
+        from fedcore.experiments.heterogeneous_local import publish
+        from scripts.run_heterogeneous_local import _source_files
+
+        proof = verify_h2_replay(args.archive, args.worker_deadline)
+        publish(args.output / "result.json", dict(archive=proof, source_files=_source_files("pareto_search_h2")))
     else:
         import torch
 
         torch.set_num_threads(2)
-        evaluate_h1_report(args.seal, args.seal_sha256, args.data_root, args.output, args.worker_deadline)
+        if args.stage == "h2-report":
+            from fedcore.experiments.heterogeneous_h2_vreport import evaluate_h2_report
+
+            evaluate_h2_report(args.archive, args.archive_sha256, args.data_root, args.output, args.worker_deadline)
+        else:
+            evaluate_h1_report(args.seal, args.seal_sha256, args.data_root, args.output, args.worker_deadline)
 
 
 def _supervise(args):
@@ -47,7 +65,7 @@ def _supervise(args):
     from fedcore.experiments.heterogeneous_local import publish, require_time
 
     if sys.platform != "win32" or args.output.resolve().drive.upper() != "D:":
-        raise ValueError("The local H1 stages require Windows and a new output directory on D:")
+        raise ValueError("The local report stages require Windows and a new output directory on D:")
     started = time.perf_counter()
     deadline = started + WINDOWS[args.stage]
     output = args.output.resolve()
@@ -65,7 +83,7 @@ def _supervise(args):
                 time.sleep(.1)
             require_time(deadline)
             if tree.poll() != 0:
-                raise RuntimeError(f"H1 CPU worker failed. See {output / 'stderr.log'}")
+                raise RuntimeError(f"CPU report worker failed. See {output / 'stderr.log'}")
             success = True
         finally:
             try:
