@@ -134,6 +134,25 @@ def test_invalid_metric_refuses_without_mutating_operator(bad):
     assert torch.equal(w, original)
 
 
+@pytest.mark.parametrize("scale", [1., 1e-20, 5e-324])
+def test_psd_admission_rejects_indefinite_metric_at_every_scale(scale):
+    operator = torch.eye(2, dtype=torch.float64)
+    moment = torch.diag(torch.tensor([scale, -scale], dtype=torch.float64))
+    before = moment.clone()
+    with pytest.raises(NumericalDomainViolation, match="positive semidefinite"):
+        solve_weighted(operator, moment, 1)
+    assert torch.equal(moment, before)
+
+
+@pytest.mark.parametrize("scale", [1., 1e-20])
+def test_psd_admission_keeps_rank_when_negative_eigenvalue_is_roundoff(scale):
+    operator = torch.eye(2, dtype=torch.float64)
+    moment = torch.diag(torch.tensor([scale, -scale * torch.finfo(torch.float64).eps], dtype=torch.float64))
+    result = solve_weighted(operator, moment, 1)
+    assert result.moment_rank == 1
+    torch.testing.assert_close(result.approximation, torch.diag(operator[0]), atol=1e-14, rtol=1e-14)
+
+
 @pytest.mark.parametrize("policy", [MetricPolicy(ridge=-1), MetricPolicy(ridge=True), MetricPolicy(rcond=float("inf")), MetricPolicy(nullspace_policy="implicit")])
 def test_invalid_policy_is_not_hidden_regularization(policy):
     with pytest.raises(NumericalDomainViolation):
