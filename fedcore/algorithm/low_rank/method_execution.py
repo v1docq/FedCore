@@ -94,7 +94,10 @@ def plan_method(model, spec, *, rank=None, rank_ratio=None, parameter_fraction=N
     from .projection_specs import ESPACE, PELA, LASER, CTRAFM, CTRMLPAFM
     from .coupled_specs import COUPLED_SPEC_TYPES
     if type(spec) in (ESPACE, PELA, LASER, CTRAFM, CTRMLPAFM):
-        raise MethodProfileError('Projection profiles require the projection executor')
+        from .projection_execution import plan_projection
+        return plan_projection(model, spec, rank=rank, rank_ratio=rank_ratio,
+            parameter_fraction=parameter_fraction, ranks=ranks, target_paths=target_paths,
+            max_peak_bytes=max_peak_bytes)
     if type(spec) in COUPLED_SPEC_TYPES:
         from .coupled_execution import plan_coupled_profile
         return plan_coupled_profile(model, spec, rank=rank, rank_ratio=rank_ratio,
@@ -347,7 +350,17 @@ def transform_method(model, calibration, spec, *, rank=None, rank_ratio=None,
     from .projection_specs import ESPACE, PELA, LASER, CTRAFM, CTRMLPAFM
     from .coupled_specs import COUPLED_SPEC_TYPES
     if type(spec) in (ESPACE, PELA, LASER, CTRAFM, CTRMLPAFM):
-        raise MethodProfileError('Projection profiles require the projection executor')
+        if calibration_kwargs is not None:
+            raise MethodProfileError('Attention calibration kwargs require a coupled profile')
+        from .projection_execution import transform_projection
+        return transform_projection(model, calibration, spec, rank=rank,
+            rank_ratio=rank_ratio, parameter_fraction=parameter_fraction, ranks=ranks,
+            target_paths=target_paths, labels=labels, base_model=base_model,
+            recovery_executor=recovery_executor, batch_size=batch_size,
+            max_workspace_bytes=max_workspace_bytes, max_peak_bytes=max_peak_bytes,
+            graph_version=graph_version, parameter_budget=parameter_budget,
+            tensor_byte_budget=tensor_byte_budget, data_role=data_role,
+            field_frequencies=field_frequencies)
     if type(spec) in COUPLED_SPEC_TYPES:
         if any(value is not None for value in (labels,group_labels,base_model,recovery_executor,field_frequencies)):
             raise MethodProfileError('Coupled profiles do not accept unrelated labels, bases or recovery')
