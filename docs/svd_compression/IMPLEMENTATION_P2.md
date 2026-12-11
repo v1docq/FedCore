@@ -48,6 +48,8 @@ GFM включается отдельно через `gfm_feature_path`: фик�
 
 ## Демонстрация
 
+Скрипт демонстрации входит в следующую часть P2. Команда доступна после подключения этой части. [PR №183](https://github.com/v1docq/FedCore/pull/183)
+
 ```powershell
 python -m examples.low_rank_ann.p2_profiles --output local-p2-demo
 ```

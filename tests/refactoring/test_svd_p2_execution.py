@@ -451,3 +451,44 @@ def test_fullrank_public_checkpoint_reload_and_torchscript_export(tmp_path, kind
     with artifact.open("rb") as stream:
         exported = torch.jit.load(stream)
     torch.testing.assert_close(exported(inputs[:1]), restored(inputs[:1]), rtol=1e-10, atol=1e-10)
+
+
+@pytest.mark.parametrize("legacy_topology", [False, True])
+def test_checkpoint_restores_model_with_shared_nonpersistent_buffers(tmp_path, legacy_topology):
+    from fedcore.tools.registry.checkpoint_manager import CheckpointManager
+
+    model = nn.Linear(2, 2)
+    scratch = torch.ones(2)
+    model.register_buffer("scratch", scratch, persistent=False)
+    model.register_buffer("scratch_alias", scratch, persistent=False)
+    manager = CheckpointManager(str(tmp_path), auto_cleanup=False)
+    payload = torch.load(io.BytesIO(manager.serialize_to_bytes(model)), weights_only=True)
+    if legacy_topology:
+        payload["topology"].pop("buffer_aliases")
+    restored = manager.restore(payload, model=model)
+    inputs = torch.eye(2)
+    torch.testing.assert_close(restored(inputs), model(inputs))
+    assert restored.scratch is restored.scratch_alias
+    assert "scratch" not in restored.state_dict()
+
+
+@pytest.mark.parametrize("value, conflict", [
+    (float("nan"), 3.0),
+    (complex(float("nan"), 1.0), complex(float("nan"), 2.0)),
+])
+def test_checkpoint_restores_shared_nan_buffer_and_rejects_conflicts(tmp_path, value, conflict):
+    from fedcore.tools.registry.checkpoint_manager import CheckpointError, CheckpointManager
+
+    model = nn.Linear(2, 2)
+    shared = torch.tensor([value])
+    model.register_buffer("shared", shared)
+    model.register_buffer("shared_alias", shared)
+    manager = CheckpointManager(str(tmp_path), auto_cleanup=False)
+    payload = torch.load(io.BytesIO(manager.serialize_to_bytes(model)), weights_only=True)
+    restored = manager.restore(payload, model=model)
+
+    assert restored.shared is restored.shared_alias
+    torch.testing.assert_close(restored.shared, shared, rtol=0, atol=0, equal_nan=True)
+    payload["state_dict"]["shared_alias"] = torch.tensor([conflict], dtype=shared.dtype)
+    with pytest.raises(CheckpointError, match="Conflicting state values for a shared buffer"):
+        manager.restore(payload, model=model)
