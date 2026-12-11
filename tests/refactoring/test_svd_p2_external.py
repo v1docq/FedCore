@@ -84,6 +84,15 @@ def test_malformed_v3_request_refuses_as_contract_data(corruption):
         CompressionRequest.parse(wire)
 
 
+@pytest.mark.parametrize("method", [[], {}])
+def test_v3_rejects_non_string_method_with_contract_error(method):
+    wire = _request(method="asvd", version=3, method_profile=MethodOptions(ASVD()), rank=2).to_dict()
+    wire["method"] = method
+    with pytest.raises(ContractError) as error:
+        CompressionRequest.parse(wire)
+    assert error.value.code == "invalid_method_options"
+
+
 def _model_data():
     model = nn.Sequential(nn.Linear(5, 3, dtype=torch.float64)).eval()
     with torch.no_grad():
