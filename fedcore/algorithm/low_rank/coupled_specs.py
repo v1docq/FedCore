@@ -9,8 +9,12 @@ from .method_errors import MethodSpecError
 
 
 def _number(value, name, *, positive=False):
-    if (type(value) not in (int, float) or not math.isfinite(value)
-            or (value <= 0 if positive else value < 0)):
+    try:
+        valid = (type(value) in (int, float) and math.isfinite(value)
+                 and (value > 0 if positive else value >= 0))
+    except OverflowError:
+        valid = False
+    if not valid:
         raise MethodSpecError(f"{name} must be finite and {'positive' if positive else 'nonnegative'}")
 
 
