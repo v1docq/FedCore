@@ -85,10 +85,10 @@ def recover_owned(model, tape, load_batch, *, config=RecoveryConfig(), device='c
                         or not bool(torch.isfinite(x).all())):
                     raise ValueError('Recovery batch must have explicit finite float inputs/int64 labels')
                 optimizer.zero_grad(set_to_none=True)
+                if progress is not None: progress('sgd_attempted', updates + 1)
                 loss = torch.nn.functional.cross_entropy(model(x.to(target)), y.to(target))
                 if not bool(torch.isfinite(loss)):
                     raise ValueError('Nonfinite recovery loss')
-                if progress is not None: progress('sgd_attempted', updates + 1)
                 loss.backward(); optimizer.step()
                 if synchronize_updates and target.type == 'cuda':
                     torch.cuda.synchronize(target)
