@@ -329,7 +329,8 @@ class CheckpointManager:
         if not isinstance(candidate, nn.Module):
             raise CheckpointError('The architecture factory must return torch.nn.Module')
         from fedcore.algorithm.low_rank.topology import module_paths, parameter_paths, TopologyError
-        from fedcore.algorithm.low_rank.svd_tools import retie_parameters, validate_tied_state
+        from fedcore.algorithm.low_rank.svd_tools import retie_parameters, validate_svd_parameter_types, validate_tied_state
+        from fedcore.models.network_impl.decomposed_layers import IDecomposed
         graph = payload.get('topology')
         if graph is not None:
             if not isinstance(graph, Mapping) or type(graph.get('version')) is not int or graph['version'] != 1:
@@ -368,6 +369,11 @@ class CheckpointManager:
             raise CheckpointError('Checkpoint keys or tensor shapes do not match the architecture')
         # assign retains each tensor dtype; restoration never mutates supplied models.
         try:
+            for path, layer in candidate.named_modules():
+                if isinstance(layer, IDecomposed):
+                    prefix = f'{path}.' if path else ''
+                    fields = ('weight', 'U', 'S', 'Vh', 'bias')
+                    validate_svd_parameter_types(state[prefix + name] for name in fields if prefix + name in state)
             candidate.load_state_dict(state, strict=True, assign=True)
         except (RuntimeError, KeyError, TypeError, ValueError) as error:
             raise CheckpointError(f'Checkpoint weights are incompatible: {error}') from error
