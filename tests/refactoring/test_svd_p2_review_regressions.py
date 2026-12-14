@@ -43,9 +43,10 @@ def test_mixed_rank_budgets_main_and_residual_and_dense_eora_refuses_fraction():
     layer = nn.Linear(8, 8, bias=False, dtype=torch.float64)
     rows = torch.randn(10, 8, dtype=torch.float64)
     with pytest.raises(MethodProfileError, match="BudgetInfeasible"):
-        transform_method(layer, rows, MixedRank(), parameter_fraction=.5)
-    result = transform_method(layer, rows, MixedRank(), parameter_fraction=.75)
-    assert sum(p.numel() for p in result.model.parameters()) == 48
+        transform_method(layer, rows, MixedRank(), parameter_fraction=.49)
+    for fraction, budget in ((.5, 32), (.75, 48)):
+        result = transform_method(layer, rows, MixedRank(), parameter_fraction=fraction)
+        assert sum(p.numel() for p in result.model.parameters()) == budget
     with pytest.raises(MethodProfileError, match="BudgetInfeasible"):
         transform_method(layer, rows, EoRA(), base_model=deepcopy(layer), parameter_fraction=.5)
 
