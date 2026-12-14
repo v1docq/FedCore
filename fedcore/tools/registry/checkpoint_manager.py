@@ -364,6 +364,12 @@ class CheckpointManager:
             topology = validate_tied_state(candidate, state)
         except TopologyError as error:
             raise CheckpointError(str(error)) from error
+        if graph is not None:
+            for field in ('module_aliases', 'parameter_aliases'):
+                actual = {frozenset(group) for group in getattr(topology, field)}
+                saved = {frozenset(group) for group in graph[field]}
+                if actual != saved:
+                    raise CheckpointError(f'Template adds checkpoint {field}')
         expected = candidate.state_dict()
         if not _same_state_shape(state, expected):
             raise CheckpointError('Checkpoint keys or tensor shapes do not match the architecture')
@@ -385,6 +391,11 @@ class CheckpointManager:
             child.training = training.get(name, child.training)
         for name, param in candidate.named_parameters():
             param.requires_grad_(payload.get('requires_grad', {}).get(name, param.requires_grad))
+        for layer in candidate.modules():
+            if isinstance(layer, IDecomposed):
+                layer._weight_requires_grad = any(
+                    parameter.requires_grad for parameter in (layer.weight, layer.U, layer.S, layer.Vh)
+                    if parameter is not None)
         return candidate
 
     def load_from_file(self, checkpoint_path, device=None, *, model=None, model_factory=None):
