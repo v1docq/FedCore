@@ -174,8 +174,26 @@ def _validate_p3_state(model, state):
             if any(value.dtype != basis.dtype or not bool(torch.isfinite(value).all())
                    for value in (mean,correction)):
                 raise CheckpointError('CTR affine state requires finite values and the declared dtype')
-            expected_correction = mean-basis@(basis.T@mean)
-            if not torch.allclose(correction,expected_correction,rtol=tolerance,atol=tolerance):
+            # The solver computes the correction in float64 before storing
+            # mean, basis and correction independently at table precision.
+            u, mu = basis.double(), mean.double()
+            scale = mu.abs().amax()
+            if scale == 0:
+                scale = 1.
+            mu = mu / scale
+            if u.shape[0] == u.shape[1]:
+                # A complete orthogonal basis has zero residual. Only the
+                # double-precision eigensolve and dot products round here.
+                expected_correction = torch.zeros_like(mu)
+                bound = 16 * len(mu) * torch.finfo(torch.double).eps
+            else:
+                expected_correction = mu - u @ (u.T @ mu)
+                # Account for rounding each stored operand (basis twice)
+                # and both dot products, even under cancellation.
+                magnitude = mu.abs() + u.abs() @ (u.abs().T @ mu.abs())
+                bound = (4 * torch.finfo(basis.dtype).eps
+                         + 2 * len(mu) * torch.finfo(torch.double).eps) * magnitude
+            if not bool(((correction.double() / scale - expected_correction).abs() <= bound).all()):
                 raise CheckpointError('CTR affine correction conflicts with its basis and mean')
 
 
@@ -329,6 +347,9 @@ def _build_model(description, seen, path):
                 field_tables, linear = p3_child('fields'), p3_child('linear')
                 if type(field_tables) is not nn.ModuleDict or type(linear) is not CTRLinearSum:
                     raise ValueError('Invalid CTR graph children')
+                for table in field_tables.values():
+                    if type(table) is nn.Embedding:
+                        table.to(dtype=dtype)
                 model = CTRFieldGraph(field_tables, linear, config['interaction_pairs'])
             else:
                 factory = {'FixedProjectorLinear':FixedProjectorLinear,
@@ -365,6 +386,7 @@ def _build_model(description, seen, path):
         return model
     if kind in ('ReferenceAttention', 'ReferenceMLP'):
         from fedcore.algorithm.low_rank.coupled_layers import ReferenceAttention, ReferenceMLP
+        from fedcore.algorithm.low_rank.structured_layers import FactorizedLinear
         config, children = description.get('config'), description.get('children')
         if (not isinstance(config, dict) or config.get('layer_type') != kind
                 or type(config.get('version')) is not int or config['version'] != 1
@@ -387,8 +409,17 @@ def _build_model(description, seen, path):
                 raise ValueError('Reference module children must match the explicit graph')
             for name, expected in expected_children.items():
                 restored = _build_model(children[name], seen, f'{path}.{name}' if path else name)
-                if (type(restored) is not nn.Linear or restored.weight.shape != expected.weight.shape
-                        or (restored.bias is None) != (expected.bias is None)):
+                if type(restored) is FactorizedLinear:
+                    if (type(restored.left) is not nn.Linear or type(restored.right) is not nn.Linear
+                            or restored.in_features != expected.in_features
+                            or restored.out_features != expected.out_features
+                            or restored.left.weight.shape != (expected.out_features, restored.rank)
+                            or restored.right.weight.shape != (restored.rank, expected.in_features)
+                            or restored.right.bias is not None
+                            or (restored.left.bias is None) != (expected.bias is None)):
+                        raise ValueError('Invalid reference graph projection factors')
+                elif (type(restored) is not nn.Linear or restored.weight.shape != expected.weight.shape
+                      or (restored.bias is None) != (expected.bias is None)):
                     raise ValueError('Reference graph projection dimensions do not match')
                 model._modules[name] = restored.to(dtype=getattr(torch, description['dtype'][6:]))
         except (TypeError, ValueError, KeyError) as error:
