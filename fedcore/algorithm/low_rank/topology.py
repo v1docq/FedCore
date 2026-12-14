@@ -110,18 +110,30 @@ def replace_modules_atomically(model, replacements: Mapping[str, nn.Module]):
     for path, _ in writes:
         if any(path != other and (path == '' or other.startswith(path + '.')) for other, _ in writes):
             raise TopologyError('Ancestor and descendant replacements cannot be applied together')
-    for path, replacement in writes:
-        replacement_ids = {id(module) for module in module_paths(replacement).values()}
-        ancestors = {id(module) for ancestor, module in paths.items()
-                     if path and (ancestor == '' or path.startswith(ancestor + '.'))}
-        if replacement_ids & ancestors:
-            raise TopologyError(f'Replacement would create a module cycle at {path!r}')
     if not writes:
         return model
     # All lookups and validation precede mutation. Direct _modules writes cannot invoke user setters.
     assignments = [(paths[path.rpartition('.')[0]], path.rpartition('.')[2], replacement)
                    for path, replacement in writes if path]
     result = prepared.get(id(model), model)
+    proposed = {(id(parent), name): replacement for parent, name, replacement in assignments}
+    visiting, checked = set(), set()
+
+    def check(module, path):
+        identity = id(module)
+        if identity in visiting:
+            raise TopologyError(f'Replacement would create a module cycle at {path!r}')
+        if identity in checked:
+            return
+        visiting.add(identity)
+        for name, child in module._modules.items():
+            child = proposed.get((identity, name), child)
+            if child is not None:
+                check(child, f'{path}.{name}' if path else name)
+        visiting.remove(identity)
+        checked.add(identity)
+
+    check(result, '')
     for parent, name, replacement in assignments:
         parent._modules[name] = replacement
     result._fedcore_requires_optimizer_rebuild = True
