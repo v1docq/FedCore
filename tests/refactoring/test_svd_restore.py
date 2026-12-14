@@ -209,14 +209,14 @@ def test_spatial_rank_larger_than_channel_rank_roundtrips_with_batchnorm(tmp_pat
     assert dense[1].weight.dtype == torch.float32
 
 
-def test_checkpoint_refuses_template_that_adds_alias_and_preserves_frozen_composition(tmp_path):
+def test_checkpoint_splits_a_template_alias_and_preserves_frozen_composition(tmp_path):
     manager = CheckpointManager(tmp_path, auto_cleanup=False)
     dense = nn.Sequential(nn.Linear(2, 2), nn.Linear(2, 2))
     dense[1].load_state_dict(dense[0].state_dict())
     template = copy.deepcopy(dense)
     template[1].weight = template[0].weight
-    with pytest.raises(CheckpointError, match='parameter_aliases'):
-        manager.deserialize_from_bytes(manager.serialize_to_bytes(dense), model=template)
+    independent = manager.deserialize_from_bytes(manager.serialize_to_bytes(dense), model=template)
+    assert independent[0].weight is not independent[1].weight
     assert template[1].weight is template[0].weight
     dense[0].weight.requires_grad_(False)
     frozen = decompose_module(dense[0])
