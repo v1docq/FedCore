@@ -95,7 +95,8 @@ def _buffer_paths(model):
     from fedcore.algorithm.low_rank.topology import module_paths
     return {f'{path}.{name}' if path else name: tensor
             for path, module in module_paths(model).items()
-            for name, tensor in module._buffers.items() if tensor is not None}
+            for name, tensor in module._buffers.items()
+            if tensor is not None and name not in module._non_persistent_buffers_set}
 
 
 def _buffer_aliases(model):
@@ -115,13 +116,22 @@ def _retie_buffers(model, groups):
             paths[owner]._buffers[name] = source
 
 
+def _same_buffer_values(left, right):
+    if left.is_complex():
+        left = torch.view_as_real(left.resolve_conj())
+        right = torch.view_as_real(right.resolve_conj())
+    if left.is_floating_point():
+        return torch.allclose(left, right, rtol=0, atol=0, equal_nan=True)
+    return torch.equal(left, right)
+
+
 def _validate_tied_buffers(model, state):
     groups = _buffer_aliases(model)
     for group in groups:
         values = [state.get(path) for path in group]
         if any(not isinstance(value, torch.Tensor) for value in values) or any(
                 value.shape!=values[0].shape or value.dtype!=values[0].dtype
-                or not torch.equal(value,values[0]) for value in values[1:]):
+                or not _same_buffer_values(value, values[0]) for value in values[1:]):
             raise CheckpointError('Conflicting state values for a shared buffer')
     return groups
 
@@ -586,7 +596,8 @@ class CheckpointManager:
         if not isinstance(candidate, nn.Module):
             raise CheckpointError('The architecture factory must return torch.nn.Module')
         from fedcore.algorithm.low_rank.topology import module_paths, parameter_paths, TopologyError
-        from fedcore.algorithm.low_rank.svd_tools import retie_parameters, validate_tied_state
+        from fedcore.algorithm.low_rank.svd_tools import retie_parameters, validate_svd_parameter_types, validate_tied_state
+        from fedcore.models.network_impl.decomposed_layers import IDecomposed
         graph = payload.get('topology')
         if graph is not None:
             if not isinstance(graph, Mapping) or type(graph.get('version')) is not int or graph['version'] != 1:
@@ -642,6 +653,11 @@ class CheckpointManager:
         _validate_p3_state(candidate,state)
         # assign retains each tensor dtype; restoration never mutates supplied models.
         try:
+            for path, layer in candidate.named_modules():
+                if isinstance(layer, IDecomposed):
+                    prefix = f'{path}.' if path else ''
+                    fields = ('weight', 'U', 'S', 'Vh', 'bias')
+                    validate_svd_parameter_types(state[prefix + name] for name in fields if prefix + name in state)
             candidate.load_state_dict(state, strict=True, assign=True)
         except (RuntimeError, KeyError, TypeError, ValueError) as error:
             raise CheckpointError(f'Checkpoint weights are incompatible: {error}') from error

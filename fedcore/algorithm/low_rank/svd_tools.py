@@ -92,8 +92,16 @@ def decompose_module(model, decomposing_mode=True, decomposer='svd', compose_mod
     return result
 
 
+def validate_svd_parameter_types(tensors):
+    """A stored SVD layer must use one dtype and device, including its bias."""
+    tensors = iter(tensors)
+    first = next(tensors, None)
+    if first is not None and any(t.dtype != first.dtype or t.device != first.device for t in tensors):
+        raise ValueError('Checkpoint weight, factors and bias must have the same dtype and device')
+
+
 def restore_svd_representation(module, values, metadata=None):
-    """Validate a layer completely before installing any restored Parameters."""
+    """Validate a layer before restoring checkpoint precision on the template device."""
     if not isinstance(values, Mapping) or any(not isinstance(value, torch.Tensor) for value in values.values()):
         raise ValueError('SVD layer state must contain tensors')
     available = set(values) & {'weight', 'U', 'S', 'Vh'}
@@ -118,6 +126,9 @@ def restore_svd_representation(module, values, metadata=None):
             raise ValueError('Checkpoint bias or groups do not match the layer')
         if metadata.get('shapes') != {name: list(value.shape) for name, value in values.items()}:
             raise ValueError('Checkpoint tensor shapes do not match representation metadata')
+        if 'decomposing_mode' not in metadata:
+            raise ValueError('Missing checkpoint decomposition mode')
+        decomposer_params = dict(metadata['decomposer_params'])
     expected_weight = module._get_composed_weight()
     expected_matrix = module._weight_to_matrix(expected_weight)
     if representation == 'one_layer':
@@ -132,20 +143,25 @@ def restore_svd_representation(module, values, metadata=None):
             raise ValueError('Invalid U/Vh factor shapes')
         if representation == 'three_layers' and values['S'].shape != batch + (u.shape[-1],):
             raise ValueError('Invalid S factor shape')
-        if any(value.dtype != u.dtype or value.device != u.device for name, value in values.items() if name != 'bias'):
-            raise ValueError('Factors must have the same dtype and device')
-    if (getattr(module, 'bias', None) is not None) != ('bias' in values) or ('bias' in values and values['bias'].shape != module.bias.shape):
+    bias = getattr(module, 'bias', None)
+    if (bias is not None) != ('bias' in values) or (bias is not None and values['bias'].shape != bias.shape):
         raise ValueError('Invalid checkpoint bias')
-    for name in ('weight', 'U', 'S', 'Vh'):
+    validate_svd_parameter_types(values.values())
+    names = ('weight', 'U', 'S', 'Vh') + (('bias',) if bias is not None else ())
+    prepared = {}
+    for name in names:
         value = values.get(name)
-        module.register_parameter(name, None if value is None else nn.Parameter(
-            value.detach().clone(), requires_grad=module._weight_requires_grad))
+        requires_grad = bias.requires_grad if name == 'bias' else module._weight_requires_grad
+        prepared[name] = None if value is None else nn.Parameter(
+            value.detach().to(device=expected_weight.device, copy=True), requires_grad=requires_grad)
+    for name, parameter in prepared.items():
+        module.register_parameter(name, parameter)
     module._representation = representation
     module.inference_mode = metadata['inference_mode'] if metadata is not None else representation != 'three_layers'
     module.compose_mode = metadata['compose_mode'] if metadata is not None else representation
     if metadata is not None:
         module.method = metadata['solver']
-        module.decomposer_params = dict(metadata['decomposer_params'])
+        module.decomposer_params = decomposer_params
         module.decomposing_mode = metadata['decomposing_mode']
 
 
