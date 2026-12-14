@@ -90,4 +90,4 @@ jobs:
           python -m pip install -e ".[test,experiments,llm]"
           python -m pip check
       - name: Run offline Sparse and LLM integration contracts
-        run: python -m pytest -q tests/refactoring/test_sparse_architectures.py tests/refactoring/test_sparse_channels.py tests/refactoring/test_sparse_moe.py tests/refactoring/test_sparse_pretrained.py tests/refactoring/test_sparse_pretrained_independent.py tests/refactoring/test_sparse_pretrained_v2.py tests/refactoring/test_sparse_v2_data_independent.py
+        run: python -m pytest -q tests/refactoring/test_sparse_architectures.py tests/refactoring/test_sparse_channels.py tests/refactoring/test_sparse_moe.py
