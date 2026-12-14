@@ -18,6 +18,7 @@ REQUIRED = {
     'fedcore/algorithm/low_rank/structured_layers.py',
     'fedcore/algorithm/low_rank/factor_recovery.py',
     'fedcore/experiments/svd_rank_policies.py',
+    'fedcore/experiments/svd_profile_measurement.py',
     'fedcore/algorithm/low_rank/execution.py',
     'fedcore/algorithm/low_rank/plans.py',
     'fedcore/algorithm/low_rank/statistics.py',
