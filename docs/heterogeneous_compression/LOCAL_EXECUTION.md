@@ -14,7 +14,9 @@
 
 ## Порядок запуска
 
-Сначала используйте среду #99 с Python 3.10.0 и PyTorch 2.2.0+cpu. Указывайте новые каталоги для каждой команды. `fashion_multim0_audit` проверяет уже записанные результаты без инференса. Допуск `compression_search_cpu_observation` проверяет учёт памяти и завершение собственного дерева процессов через Windows Job Object. Его квитанция нужна пакету `compression_search_local_ms`, который читает закреплённые веса DigitsMLP и матричные источники прежнего пакета. Для восстановления среды сравниваются пары «пакет, версия». Код FedCore проверяется отдельно по хешам файлов.
+Сначала используйте среду #99 с Python 3.10.0 и PyTorch 2.2.0+cpu. Указывайте новые каталоги для каждой команды. `fashion_multim0_audit` проверяет уже записанные результаты без инференса. Допуск `compression_search_cpu_observation` проверяет учёт памяти и завершение собственного дерева процессов через Windows Job Object. Его квитанция нужна пакету `compression_search_local_ms`, который читает закреплённые веса DigitsMLP и матричные источники прежнего пакета. Для восстановления среды сравниваются пары «пакет, версия». В M+S передайте полный SHA согласованной чистой рабочей копии с исполнителем через `$msRevision`. База `9d06eef` служит исторической ссылкой. Хеши исполняемых файлов сверяются перед каждой задачей.
+
+Для `$inventory` используйте извлечённый без изменения байтов `artifact-manifest.json` из №140, коммит `8cfa54d2abdc1e56fc3dbbd457a06588fe4d6e52`. Получите его через `git archive` по пути `docs/svd_compression/results/issue-99-local-2-2026-10-21/artifact-manifest.json` и распакуйте вне checkout. Исполнитель проверяет исходный SHA-256, а затем сверяет по этому манифесту исторические веса и данные.
 
 ```powershell
 & $cpuPython -m fedcore.experiments.fashion_multim0_audit --source $fashionArchive --output "$runs/01-fashion/audit.json"
@@ -22,7 +24,8 @@
 & $cpuPython -m fedcore.experiments.compression_search_local_ms --output "$runs/03-issue99-ms" `
   --source-root $digitsSources --matrix-source-root $matrixSources `
   --observation "$runs/02-observation/observation-receipt.json" `
-  --approved-plan $localPlan --independent-auditor $historicalAudit
+  --approved-plan $localPlan --independent-auditor $historicalAudit `
+  --source-revision $msRevision --published-inventory $inventory
 ```
 
 Для CV используйте Python с PyTorch 2.2.0+cu121, torchvision 0.17.0+cu121, ONNX 1.16.2, ONNX Runtime 1.18.1, `psutil` и `pywin32`. `$checkpoint` указывает на сохранённые веса M0, `$cifarRoot` — на родительский каталог `cifar-10-batches-py`, `$gpuUuid` — на UUID RTX 4080. Windows GPU Engine и `nvidia-smi` проверяют нагрузку и свободную память. CUDA Driver API подтверждает UUID фактического CUDA-контекста. Исполнитель сохраняет сведения о среде, источниках и наблюдении. Временные файлы ONNX размещаются под коротким ASCII-путём `D:/FedCore-local-tmp`.
