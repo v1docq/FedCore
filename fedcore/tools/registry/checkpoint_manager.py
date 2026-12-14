@@ -328,7 +328,7 @@ class CheckpointManager:
             model_factory() if model_factory is not None else build_model(payload.get('architecture')))
         if not isinstance(candidate, nn.Module):
             raise CheckpointError('The architecture factory must return torch.nn.Module')
-        from fedcore.algorithm.low_rank.topology import module_paths, parameter_paths, TopologyError
+        from fedcore.algorithm.low_rank.topology import inspect_topology, module_paths, parameter_paths, TopologyError
         from fedcore.algorithm.low_rank.svd_tools import retie_parameters, validate_svd_parameter_types, validate_tied_state
         from fedcore.models.network_impl.decomposed_layers import IDecomposed
         graph = payload.get('topology') if 'format' in payload else None
@@ -357,23 +357,27 @@ class CheckpointManager:
                 paths = module_paths(candidate)
             params = parameter_paths(candidate)
             trainable = payload.get('requires_grad', {})
-            for group in graph['parameter_aliases']:
+            aliases = graph['parameter_aliases']
+            for group in aliases:
                 if any(path not in params or params[path].shape != params[group[0]].shape for path in group):
                     raise CheckpointError('Incompatible checkpoint parameter_aliases')
+                first = state.get(group[0])
+                if not isinstance(first, torch.Tensor) or any(
+                        not isinstance(state.get(path), torch.Tensor) or state[path].dtype != first.dtype
+                        or not torch.equal(state[path], first) for path in group[1:]):
+                    raise CheckpointError(f'Conflicting checkpoint values for tied Parameters: {group}')
                 if len({trainable[path] for path in group if path in trainable}) > 1:
                     raise CheckpointError('Conflicting requires_grad for tied Parameters')
-            retie_parameters(candidate, graph['parameter_aliases'])
-        try:
-            topology = validate_tied_state(candidate, state)
-        except TopologyError as error:
-            raise CheckpointError(str(error)) from error
-        if graph is not None:
-            for field in ('module_aliases', 'parameter_aliases'):
-                actual = {frozenset(group) for group in getattr(topology, field)}
-                saved = {frozenset(group) for group in graph[field]}
-                if actual != saved:
-                    label = field.replace('_', ' ')
-                    raise CheckpointError(f'Template adds checkpoint {label} ({field})')
+            topology = inspect_topology(candidate)
+            if set(map(frozenset, topology.module_aliases)) != set(map(frozenset, graph['module_aliases'])):
+                raise CheckpointError('Checkpoint module aliases do not match the architecture')
+            if topology.storage_aliases:
+                raise CheckpointError('Checkpoint restoration does not support shared storage views')
+        else:
+            try:
+                aliases = validate_tied_state(candidate, state).parameter_aliases
+            except TopologyError as error:
+                raise CheckpointError(str(error)) from error
         expected = candidate.state_dict()
         if not _same_state_shape(state, expected):
             raise CheckpointError('Checkpoint keys or tensor shapes do not match the architecture')
@@ -389,7 +393,11 @@ class CheckpointManager:
             raise CheckpointError(f'Checkpoint weights are incompatible: {error}') from error
         candidate.to(device or 'cpu')
         # assign=True and device conversion may each replace Parameter objects.
-        retie_parameters(candidate, topology.parameter_aliases)
+        retie_parameters(candidate, aliases)
+        if graph is not None:
+            actual = inspect_topology(candidate).parameter_aliases
+            if set(map(frozenset, actual)) != set(map(frozenset, aliases)):
+                raise CheckpointError('Checkpoint parameter_aliases do not match the architecture')
         training = payload.get('training', {})
         for name, child in candidate.named_modules(remove_duplicate=False):
             child.training = training.get(name, child.training)
