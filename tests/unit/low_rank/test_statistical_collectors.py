@@ -160,3 +160,21 @@ def test_invalid_loss_and_batch_have_explicit_refusal():
         collect(layer, [(torch.ones(1, 1), torch.ones(1, 1))], loss_fn=lambda output, labels: torch.tensor(0.))
     with pytest.raises(NumericalDomainViolation, match="matching batch"):
         collect(layer, [(torch.ones(2, 1), torch.ones(1, 1))])
+
+
+def test_gradient_collection_preserves_inputs_and_targets_with_inplace_operations():
+    model = nn.Sequential(nn.LeakyReLU(.5, inplace=True), nn.Linear(2, 1, dtype=torch.float64))
+    inputs = torch.tensor([[-2., 1.], [1., -4.]], dtype=torch.float64)
+    labels = torch.tensor([[2.], [3.]], dtype=torch.float64)
+    expected_inputs, expected_labels = inputs.clone(), labels.clone()
+
+    def loss(prediction, observed):
+        return (prediction - observed.add_(1)).square()
+
+    result = collect_empirical_gradient_squares(
+        model, ("1",), [(inputs, labels)], loss, passport(),
+        GradientCollectionMetadata("unreduced_squared_error_v1", "observed-targets"),
+        max_examples=2, max_batches=1)
+    assert result["1"].passport.count == 2
+    torch.testing.assert_close(inputs, expected_inputs, rtol=0, atol=0)
+    torch.testing.assert_close(labels, expected_labels, rtol=0, atol=0)
