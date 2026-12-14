@@ -69,6 +69,33 @@ def test_manager_restores_allowlisted_profiles_from_real_file(tmp_path, mode, pr
     assert not (restored.U if restored.U is not None else restored.weight).requires_grad
 
 
+@pytest.mark.parametrize('representation', ['one_layer', 'two_layers', 'three_layers'])
+def test_svd_restore_keeps_checkpoint_precision_in_float32_template(tmp_path, representation):
+    dense = nn.Linear(3, 2, dtype=torch.float64)
+    with torch.no_grad():
+        dense.weight.copy_(torch.tensor([[2., -1., 0.5], [0.25, 1.5, 3.]], dtype=torch.float64))
+        dense.bias.copy_(torch.tensor([1. + 2.**-40, -2. - 2.**-39], dtype=torch.float64))
+    fitted = decompose_module(copy.deepcopy(dense), compose_mode=representation)
+    fitted.compose_weight_for_inference()
+    path = tmp_path / 'fp64-svd.pt'
+    torch.save(fitted.state_dict(), path)
+    template = nn.Linear(3, 2, dtype=torch.float32)
+    template.bias.requires_grad_(False)
+    before = copy.deepcopy(template.state_dict())
+
+    restored = load_svd_state_dict(template, True, path)
+
+    assert restored._representation == representation
+    assert {parameter.dtype for parameter in restored.parameters()} == {torch.float64}
+    assert {parameter.device for parameter in restored.parameters()} == {template.weight.device}
+    assert not restored.bias.requires_grad
+    assert torch.equal(restored.bias, dense.bias)
+    x = torch.tensor([[0., 0., 0.], [1., 2., -3.]], dtype=torch.float64)
+    torch.testing.assert_close(restored(x), dense(x), atol=1e-12, rtol=1e-12)
+    for name, value in before.items():
+        torch.testing.assert_close(template.state_dict()[name], value, atol=0, rtol=0)
+
+
 def test_legacy_three_factor_checkpoint_remains_supported(tmp_path):
     dense = nn.Linear(5, 4).double()
     fitted = decompose_module(copy.deepcopy(dense))
@@ -79,7 +106,7 @@ def test_legacy_three_factor_checkpoint_remains_supported(tmp_path):
     torch.testing.assert_close(restored(x), dense(x))
 
 
-@pytest.mark.parametrize('corruption', ['version', 'shape', 'missing', 'representation'])
+@pytest.mark.parametrize('corruption', ['version', 'shape', 'missing', 'representation', 'mixed_bias_dtype', 'missing_mode'])
 def test_invalid_last_node_does_not_mutate_template(tmp_path, corruption):
     fitted = decompose_module(nn.Sequential(nn.Linear(5, 4), nn.Linear(4, 3)))
     state = fitted.state_dict()
@@ -89,6 +116,10 @@ def test_invalid_last_node_does_not_mutate_template(tmp_path, corruption):
         state['1.Vh'] = torch.zeros(3, 99)
     elif corruption == 'missing':
         del state['1.Vh']
+    elif corruption == 'mixed_bias_dtype':
+        state['1.bias'] = state['1.bias'].double()
+    elif corruption == 'missing_mode':
+        del state._metadata['1']['fedcore_svd']['decomposing_mode']
     else:
         state._metadata['1']['fedcore_svd']['representation'] = 'one_layer'
     path = tmp_path / 'bad.pt'
@@ -140,6 +171,15 @@ def test_corrupt_manager_representation_rejects_without_mutation(tmp_path):
     payload = torch.load(io.BytesIO(manager.serialize_to_bytes(decompose_module(nn.Linear(4, 3)))), weights_only=True)
     payload['architecture']['representation']['version'] = 99
     with pytest.raises(CheckpointError, match='version'):
+        manager.restore(payload)
+
+
+def test_checkpoint_manager_rejects_bias_with_incompatible_dtype(tmp_path):
+    manager = CheckpointManager(str(tmp_path), auto_cleanup=False)
+    layer = decompose_module(nn.Linear(4, 3, dtype=torch.float64))
+    payload = torch.load(io.BytesIO(manager.serialize_to_bytes(layer)), weights_only=True)
+    payload['state_dict']['bias'] = payload['state_dict']['bias'].float()
+    with pytest.raises(CheckpointError, match='same dtype and device'):
         manager.restore(payload)
 
 
