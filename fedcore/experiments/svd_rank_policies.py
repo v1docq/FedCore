@@ -75,6 +75,7 @@ class IsolatedRankEvaluation:
     statistics_id: str = ""
     statistics_role: str = "calibration"
     score_semantics: str = "isolated_observed"
+    candidate_id: str | None = None
 
     def __post_init__(self):
         _finite(self.score,"observed score")
@@ -195,6 +196,10 @@ def select_isolated_ranks(family,operators,rank_grid,evaluations,budget,*,
     """
     operators,grids=_operators(operators,rank_grid)
     observed,context=_evaluations(operators,grids,evaluations,unit)
+    for (path, rank), evaluation in observed.items():
+        expected = _candidate(family, {path: rank}, method_options).candidate_id
+        if evaluation.candidate_id != expected:
+            raise ValueError("rank observation does not match the scheduled candidate and method options")
     tables=tuple(CandidateTable(f"target:{op.path}",tuple(
         CandidateOption(f"rank:{rank:012d}",(rank,),observed[op.path,rank].score,op.storages(rank))
         for rank in grids[op.path]),(op.path,),(min(op.shape),)) for op in operators)

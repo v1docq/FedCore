@@ -38,6 +38,7 @@ class FedCore(Fedot):
         self.logger = logging.getLogger('Fedcore')
         self.fedcore_model = None
         self.__original_model = None
+        self._managed_solver = None
         self._owns_dask = False
         self._adaptation = FedcoreModels()
         self.metric_dict = None
@@ -48,7 +49,10 @@ class FedCore(Fedot):
 
     @property
     def compressed_model(self):
-        operation = self.fedcore_model
+        return self._compressed_model(self.fedcore_model)
+
+    @staticmethod
+    def _compressed_model(operation):
         if isinstance(operation, Pipeline):
             operation = extract_fitted_operation(operation)
         compressed = getattr(operation, 'model_after', None)
@@ -109,15 +113,22 @@ class FedCore(Fedot):
             builder.add_node(operation_type=camel_to_snake(name) + '_model', params=params)
         return builder.build()
 
-    def __init_solver(self, data=None):
+    def _new_solver(self, evolution):
+        if not evolution:
+            return self.__build_assumption()
         settings = self.manager.automl_config.fedot_config.to_dict()
-        self.manager.solver = Fedot(**settings, use_input_preprocessing=False, use_auto_preprocessing=False)
-        self.manager.solver.params.data['initial_assumption'] = self.__build_assumption()
-        return data
+        solver = Fedot(**settings, use_input_preprocessing=False, use_auto_preprocessing=False)
+        solver.params.data['initial_assumption'] = self.__build_assumption()
+        return solver
 
-    def __init_solver_no_evo(self, data=None):
-        self.manager.solver = self.__build_assumption()
-        return data
+    @staticmethod
+    def _unfitted_copy(pipeline):
+        # Pipeline.fit reuses fitted nodes. Leave earlier results intact.
+        fitted = {id(node.fitted_operation): None for node in pipeline.nodes
+                  if node.fitted_operation is not None}
+        candidate = deepcopy(pipeline, fitted)
+        candidate.unfit()
+        return candidate
 
     def _resolve_model(self, specification):
         if isinstance(specification, torch.nn.Module):
@@ -139,7 +150,7 @@ class FedCore(Fedot):
             return load_backbone(str(specification), self.manager.learning_config.learning_strategy_params)
         raise TypeError('Expected torch.nn.Module, backbone name or checkpoint specification')
 
-    def _process_input_data(self, data):
+    def _process_input_data(self, data, *, remember_original=True):
         if not isinstance(data, CompressionInputData):
             raise TypeError('input_data must be CompressionInputData')
         specification = data.model
@@ -151,15 +162,14 @@ class FedCore(Fedot):
         processed.model = model
         processed.supplementary_data = deepcopy(data.supplementary_data)
         processed.supplementary_data.is_auto_preprocessed = True
-        if self.__original_model is None:
+        if remember_original and self.__original_model is None:
             self.__original_model = deepcopy(model)
         return processed
 
-    def _save_metrics_from_evaluator(self):
-        solver = self.manager.solver
+    def _save_metrics_from_evaluator(self, solver, fitted):
         if getattr(solver, 'history', None) is None:
             return
-        operation = extract_fitted_operation(self.fedcore_model) if isinstance(self.fedcore_model, Pipeline) else self.fedcore_model
+        operation = extract_fitted_operation(fitted) if isinstance(fitted, Pipeline) else fitted
         fedcore_id = getattr(operation, '_fedcore_id', None)
         model_id = getattr(operation, '_model_id_after', None)
         if fedcore_id and model_id:
@@ -179,38 +189,49 @@ class FedCore(Fedot):
         return data
 
     def fit(self, input_data, manually_done=False, **kwargs):
-        validate_config(self.manager)
-        with self._adaptation:
-            try:
-                data = self._process_input_data(input_data)
-                self.__init_fedcore_backend(data)
-                self.__init_dask(data)
-                if self.manager.solver is None:
-                    self.__init_solver(data)
-                if self.manager.learning_config.learning_strategy == 'from_scratch' and not manually_done:
-                    data = self._pretrain_before_optimise(data)
-                self.fedcore_model = self.manager.solver.fit(data, **kwargs)
-                self._save_metrics_from_evaluator()
-                return self.fedcore_model
-            finally:
-                self.shutdown()
+        return self._fit_model(input_data, evolution=True, manually_done=manually_done, **kwargs)
 
     def fit_no_evo(self, input_data, manually_done=False, **kwargs):
+        return self._fit_model(input_data, evolution=False, manually_done=manually_done)
+
+    def _fit_model(self, input_data, *, evolution, manually_done, **kwargs):
         validate_config(self.manager)
         with self._adaptation:
             try:
-                data = self._process_input_data(input_data)
+                data = self._process_input_data(input_data, remember_original=False)
+                original = deepcopy(data.model)
                 self.__init_fedcore_backend(data)
                 self.__init_dask(data)
-                if self.manager.solver is None:
-                    self.__init_solver_no_evo(data)
-                fitted = self.manager.solver.fit(data)
-                operation = extract_fitted_operation(self.manager.solver) if isinstance(self.manager.solver, Pipeline) else self.manager.solver
-                self.fedcore_model = operation
-                self.optimised_model = self.compressed_model
-                return fitted
+                current = self.manager.solver
+                managed = current is None or current is self._managed_solver
+                if managed:
+                    solver = self._new_solver(evolution)
+                elif isinstance(current, Pipeline):
+                    solver = self._unfitted_copy(current)
+                else:
+                    solver = deepcopy(current)
+                if evolution:
+                    if self.manager.learning_config.learning_strategy == 'from_scratch' and not manually_done:
+                        data = self._pretrain_before_optimise(data)
+                    predefined = kwargs.get('predefined_model')
+                    if isinstance(predefined, Pipeline) and predefined.is_fitted:
+                        kwargs['predefined_model'] = self._unfitted_copy(predefined)
+                    fitted = solver.fit(data, **kwargs)
+                    self._save_metrics_from_evaluator(solver, fitted)
+                    operation = fitted
+                else:
+                    fitted = solver.fit(data)
+                    operation = extract_fitted_operation(solver) if isinstance(solver, Pipeline) else solver
+                compressed = self._compressed_model(operation)
             finally:
                 self.shutdown()
+        self.manager.solver = solver
+        self._managed_solver = solver if managed else None
+        self.__original_model = original
+        self.fedcore_model = operation
+        self.optimised_model = compressed
+        self.metric_dict = self.manager.predicted_labels = None
+        return fitted
 
     def predict(self, predict_data, output_mode='fedcore', **kwargs):
         if output_mode not in ('fedcore', 'original', 'default', 'model_before', 'model_after', 'raw', 'labels', 'probs'):
@@ -221,12 +242,7 @@ class FedCore(Fedot):
         else:
             model = self.compressed_model or self.original_model
         if isinstance(model, torch.nn.Module):
-            result = predict_module(model, data, kwargs.get('split', 'val'))
-            if data.task.task_type.name == 'classification' and output_mode != 'raw':
-                if output_mode == 'labels':
-                    result.predict = result.predict.argmax(dim=-1)
-                else:
-                    result.predict = torch.softmax(result.predict, dim=-1)
+            result = predict_module(model, data, kwargs.get('split', 'val'), output_mode)
         elif self.fedcore_model is not None:
             with self._adaptation:
                 result = self.fedcore_model.predict(data, output_mode)
