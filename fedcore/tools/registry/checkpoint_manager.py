@@ -440,11 +440,11 @@ class CheckpointManager:
             model_factory() if model_factory is not None else build_model(payload.get('architecture')))
         if not isinstance(candidate, nn.Module):
             raise CheckpointError('The architecture factory must return torch.nn.Module')
-        from fedcore.algorithm.low_rank.topology import module_paths, parameter_paths, TopologyError
+        from fedcore.algorithm.low_rank.topology import inspect_topology, module_paths, parameter_paths, TopologyError
         from fedcore.algorithm.low_rank.svd_tools import retie_parameters, validate_svd_parameter_types, validate_tied_state
         from fedcore.models.network_impl.decomposed_layers import IDecomposed
-        graph = payload.get('topology')
-        if graph is not None:
+        graph = payload.get('topology') if 'format' in payload else None
+        if 'format' in payload and 'topology' in payload:
             if not isinstance(graph, Mapping) or type(graph.get('version')) is not int or graph['version'] != 1:
                 raise CheckpointError('Unknown checkpoint topology version')
             paths = module_paths(candidate)
@@ -468,10 +468,29 @@ class CheckpointManager:
                     paths[owner]._modules[name] = source
                 paths = module_paths(candidate)
             params = parameter_paths(candidate)
-            for group in graph['parameter_aliases']:
-                if any(params[path].shape != params[group[0]].shape for path in group):
-                    raise CheckpointError('Incompatible checkpoint parameter aliases')
-            retie_parameters(candidate, graph['parameter_aliases'])
+            trainable = payload.get('requires_grad', {})
+            aliases = graph['parameter_aliases']
+            for group in aliases:
+                if any(path not in params or params[path].shape != params[group[0]].shape for path in group):
+                    raise CheckpointError('Incompatible checkpoint parameter_aliases')
+                first = state.get(group[0])
+                if not isinstance(first, torch.Tensor) or any(
+                        not isinstance(state.get(path), torch.Tensor) or state[path].dtype != first.dtype
+                        or not torch.equal(state[path], first) for path in group[1:]):
+                    raise CheckpointError(f'Conflicting checkpoint values for tied Parameters: {group}')
+                if len({trainable[path] for path in group if path in trainable}) > 1:
+                    raise CheckpointError('Conflicting requires_grad for tied Parameters')
+            topology = inspect_topology(candidate)
+            if set(map(frozenset, topology.module_aliases)) != set(map(frozenset, graph['module_aliases'])):
+                raise CheckpointError('Checkpoint module aliases do not match the architecture')
+            if topology.storage_aliases:
+                raise CheckpointError('Checkpoint restoration does not support shared storage views')
+        else:
+            try:
+                aliases = validate_tied_state(candidate, state).parameter_aliases
+            except TopologyError as error:
+                raise CheckpointError(str(error)) from error
+        if graph is not None:
             groups = graph.get('buffer_aliases', _buffer_aliases(candidate))
             buffers = _buffer_paths(candidate)
             if (not isinstance(groups,(tuple,list)) or any(
@@ -488,10 +507,6 @@ class CheckpointManager:
                     raise CheckpointError('Incompatible checkpoint buffer aliases')
             _retie_buffers(candidate,groups)
         buffer_ties = _validate_tied_buffers(candidate,state)
-        try:
-            topology = validate_tied_state(candidate, state)
-        except TopologyError as error:
-            raise CheckpointError(str(error)) from error
         expected = candidate.state_dict()
         if not _same_state_shape(state, expected):
             raise CheckpointError('Checkpoint keys or tensor shapes do not match the architecture')
@@ -507,12 +522,16 @@ class CheckpointManager:
             raise CheckpointError(f'Checkpoint weights are incompatible: {error}') from error
         candidate.to(device or 'cpu')
         # assign=True and device conversion may each replace Parameter objects.
-        retie_parameters(candidate, topology.parameter_aliases)
+        retie_parameters(candidate, aliases)
+        if graph is not None:
+            actual = inspect_topology(candidate).parameter_aliases
+            if set(map(frozenset, actual)) != set(map(frozenset, aliases)):
+                raise CheckpointError('Checkpoint parameter_aliases do not match the architecture')
         _retie_buffers(candidate,buffer_ties)
         training = payload.get('training', {})
-        for name, child in candidate.named_modules():
+        for name, child in candidate.named_modules(remove_duplicate=False):
             child.training = training.get(name, child.training)
-        for name, param in candidate.named_parameters():
+        for name, param in candidate.named_parameters(remove_duplicate=False):
             param.requires_grad_(payload.get('requires_grad', {}).get(name, param.requires_grad))
         if 'method_evidence' in payload:
             import json
@@ -520,6 +539,11 @@ class CheckpointManager:
                 candidate._fedcore_method_evidence = json.loads(json.dumps(payload['method_evidence'], allow_nan=False))
             except (TypeError, ValueError) as error:
                 raise CheckpointError('Invalid finite method evidence') from error
+        for layer in candidate.modules():
+            if isinstance(layer, IDecomposed):
+                layer._weight_requires_grad = any(
+                    parameter.requires_grad for parameter in (layer.weight, layer.U, layer.S, layer.Vh)
+                    if parameter is not None)
         return candidate
 
     def load_from_file(self, checkpoint_path, device=None, *, model=None, model_factory=None):

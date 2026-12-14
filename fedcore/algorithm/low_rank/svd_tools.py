@@ -1,5 +1,6 @@
 """Atomic module decomposition and restoration of the actual stored representation."""
 from copy import deepcopy
+from collections import OrderedDict
 from collections.abc import Mapping
 import torch
 from torch import nn
@@ -226,7 +227,17 @@ def load_svd_state_dict(model, decomposing_mode, state_dict_path, compose_mode=N
     if len(modes) > 1:
         raise ValueError('Mixed convolution modes require a CheckpointManager architecture descriptor')
     mode = next(iter(modes), decomposing_mode)
-    candidate = decompose_module(candidate, False, compose_mode=compose_mode, decomposer_params=decomposer_params)
+    # The checkpoint supplies the factor shapes. Preparing a dense shell must
+    # not validate its configured spatial rank against a channel decomposition.
+    params = dict(decomposer_params or {})
+    rank = params.pop('rank', None)
+    if rank is not None and (type(rank) is not int or rank < 1):
+        raise ValueError('Requested rank must be a positive integer')
+    candidate = decompose_module(candidate, False, compose_mode=compose_mode, decomposer_params=params)
+    if rank is not None:
+        for layer in candidate.modules():
+            if isinstance(layer, IDecomposed):
+                layer.decomposer_params['rank'] = rank
     if mode == 'spatial':
         for layer in candidate.modules():
             if type(layer).__name__ == 'DecomposedConv2d':
@@ -254,8 +265,17 @@ def load_svd_state_dict(model, decomposing_mode, state_dict_path, compose_mode=N
     _load_svd_params(candidate, state_dict)
     retie_parameters(candidate, stored_aliases)
     topology = validate_tied_state(candidate, state_dict)
-    candidate.load_state_dict(state_dict, strict=True)
+    trainable = {name: parameter.requires_grad for name, parameter in candidate.named_parameters()}
+    expected = candidate.state_dict()
+    placed = OrderedDict((key, value.to(expected[key].device)
+                          if key in expected and isinstance(expected[key], torch.Tensor)
+                          and isinstance(value, torch.Tensor) else value)
+                         for key, value in state_dict.items())
+    placed._metadata = metadata
+    candidate.load_state_dict(placed, strict=True, assign=True)
     retie_parameters(candidate, topology.parameter_aliases)
+    for name, parameter in candidate.named_parameters():
+        parameter.requires_grad_(trainable[name])
     candidate._fedcore_requires_optimizer_rebuild = True
     return candidate
 

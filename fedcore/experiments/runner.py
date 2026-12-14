@@ -304,8 +304,11 @@ def apply_candidate(model, bundle, protocol, candidate):
     from fedcore.algorithm.low_rank.topology import inspect_topology
     if inspect_topology(model).storage_aliases:
         raise UnsupportedOperation("Candidate copying does not support shared storage views")
-    model = copy.deepcopy(model)
     method, parameters = candidate.method, json_value(candidate.parameters)
+    # Weighted SVD preflights its live buffers before producing its own copy.
+    # Each step of a nonempty chain also returns an independent result.
+    if method not in ("weighted_svd", "chain"):
+        model = copy.deepcopy(model)
     if method == "chain":
         steps = []
         for step in candidate.chain:

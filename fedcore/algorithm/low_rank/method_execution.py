@@ -141,15 +141,19 @@ def plan_method(model, spec, *, rank=None, rank_ratio=None, parameter_fraction=N
         SVDLLMV1: "svdllm_v1_current_input_ls", SVDLLMV2: "svdllm_v2_corrected_support",
         SVDLLMV5: "svdllm_v5_factor_lora", EoRA: "residual_input_second_moment",
         MixedRank: spec.metric if type(spec) is MixedRank else ""}
-    if type(spec) in (AFM, Bolaco) and parameter_fraction is not None:
+    if type(spec) is EoRA and parameter_fraction is not None:
+        raise MethodProfileError("BudgetInfeasible: dense EoRA retains the complete base and adds residual factors")
+    if type(spec) in (AFM, Bolaco, MixedRank) and parameter_fraction is not None:
         from .plans import FixedRank
         adjusted = []
         for step in base.steps:
             m, n = step.operator.shape
             total_budget = math.floor(parameter_fraction*(m*n+step.operator.bias_elements))
-            affordable = math.floor((total_budget-m)/(m+n))
+            fixed = step.operator.bias_elements if type(spec) is MixedRank else m
+            residual = spec.residual_rank if type(spec) is MixedRank else 0
+            affordable = (total_budget - fixed) // (m+n) - residual
             if affordable < 1:
-                raise MethodProfileError('BudgetInfeasible: affine mean correction does not fit parameter fraction')
+                raise MethodProfileError('BudgetInfeasible: required bias and residual factors exceed parameter fraction')
             chosen = min(affordable, min(m,n))
             adjusted.append(replace(step, rank=chosen, structure=FixedRank(chosen)))
         base = replace(base, steps=tuple(adjusted))
@@ -167,8 +171,8 @@ def _check_data(model, calibration, batch_size, workspace, peak):
         _positive(value, name)
     if peak > 12 * 1024**3 or workspace > peak:
         raise MethodProfileError("Workspace must fit a declared peak of at most 12 GiB")
-    if calibration[0].numel() * calibration.element_size() > workspace:
-        raise MethodProfileError("ResourceLimitExceeded: calibration sample exceeds workspace")
+    if min(len(calibration), batch_size) * calibration[0].numel() * calibration.element_size() > workspace:
+        raise MethodProfileError("ResourceLimitExceeded: calibration batch copy exceeds workspace")
     topology = inspect_topology(model)
     if topology.storage_aliases:
         raise TopologyError("P2 copying rejects storage views before copying any model")
@@ -192,13 +196,13 @@ def _collect_rows(model, layer, calibration, *, batch_size, workspace, peak, res
             raise MethodProfileError("ResourceLimitExceeded: bounded observation collection")
         if not bool(torch.isfinite(value).all()):
             raise MethodProfileError("Nonfinite layer observations")
-        chunks.append(value.reshape(-1, value.shape[-1]).clone())
+        chunks.append(value.clone(memory_format=torch.contiguous_format).view(-1, value.shape[-1]))
         used += extra
     handle = layer.register_forward_pre_hook(capture)
     try:
         with torch.no_grad():
             for batch in calibration.split(batch_size):
-                model(batch)
+                model(batch.clone())
     finally:
         handle.remove()
     if not chunks:
@@ -234,7 +238,7 @@ def _author_eora_gram(model, layer, calibration, batch_size):
     try:
         with torch.no_grad():
             for batch in calibration.split(batch_size):
-                model(batch)
+                model(batch.clone())
     finally:
         handle.remove()
     return gram, {'updates':updates,'batch_size':batch_size,
@@ -255,9 +259,12 @@ def _install(layer, answer):
     original_bias = layer.bias if bias is None else bias
     base = nn.Linear(layer.in_features, layer.out_features, bias=original_bias is not None,
                      device=_matrix(layer).device, dtype=_matrix(layer).dtype)
+    trainable = layer._weight_requires_grad if isinstance(layer, DecomposedLinear) else layer.weight.requires_grad
+    base.weight.requires_grad_(trainable)
     if original_bias is not None:
         with torch.no_grad():
             base.bias.copy_(original_bias)
+        base.bias.requires_grad_(layer.bias.requires_grad if layer.bias is not None else trainable)
     result = DecomposedLinear(base, decomposing_mode=False, compose_mode="two_layers")
     result.decomposing_mode = True
     result.set_U_S_Vh(u, s, vh)
@@ -286,7 +293,9 @@ def _statistical_solve(spec, weight, bias, rows, passport, rank, group_labels, f
         return solve_fwsvd(weight, fisher, rank, epsilon=spec.epsilon,
                            zero_policy='reject' if spec.zero_policy == 'error' else spec.zero_policy)
     if type(spec) in (AFM, Bolaco):
-        outputs = rows @ weight.T + (bias if bias is not None else 0)
+        outputs = rows @ weight.T
+        if bias is not None:
+            outputs.add_(bias)
         if type(spec) is AFM:
             moments = _centered(outputs, passport)
         else:
@@ -390,7 +399,10 @@ def transform_method(model, calibration, spec, *, rank=None, rank_ratio=None,
     if type(spec) is EoRA:
         if not isinstance(base_model, nn.Module):
             raise MethodProfileError("EoRA requires an explicit independent dense base model")
-        _check_data(base_model, calibration, batch_size, max_workspace_bytes, max_peak_bytes)
+        base_topology = _check_data(base_model, calibration, batch_size, max_workspace_bytes, max_peak_bytes)
+        if (base_topology.module_aliases != topology.module_aliases
+                or base_topology.parameter_aliases != topology.parameter_aliases):
+            raise MethodProfileError("EoRA base and reference must share the same alias topology")
         base_paths, source_paths = module_paths(base_model), module_paths(model)
         if set(base_paths) != set(source_paths) or any(
                 type(base_paths[path]) is not type(source_paths[path]) for path in source_paths):
@@ -440,6 +452,11 @@ def transform_method(model, calibration, spec, *, rank=None, rank_ratio=None,
                     fisher = _collect_fisher(work, path, calibration, labels, spec, passport,
                                               max_workspace_bytes, max_peak_bytes)
                 if type(spec) in (ASVD, FWSVD, AFM, Bolaco, FLARSVD):
+                    if type(spec) in (AFM, Bolaco):
+                        output_bytes = len(rows) * weight.shape[0] * weight.element_size()
+                        live = rows.numel() * rows.element_size() + 2 * output_bytes
+                        if live > max_workspace_bytes or reserve + live > max_peak_bytes:
+                            raise MethodProfileError("ResourceLimitExceeded: affine output statistics")
                     answer = _statistical_solve(spec, weight, bias, rows, passport,
                         step.rank, group_labels, fisher)
                     replacement = _install(layer, answer)
@@ -449,7 +466,7 @@ def transform_method(model, calibration, spec, *, rank=None, rank_ratio=None,
                     answer, replacement = _structured_solve(model, work, path, layer,
                         spec, weight, bias, rows, passport, step.rank, recovery_executor,
                         initialization_rows, author_gram)
-            snapshot = hashlib.sha256((current_id + _tensor_id(rows) +
+            snapshot = hashlib.sha256((current_id + data_id + _tensor_id(rows) +
                 json.dumps(method_payload(spec), sort_keys=True) +
                 ('' if author_gram is None else _tensor_id(author_gram[0])+
                  json.dumps(author_gram[1],sort_keys=True))).encode()).hexdigest()

@@ -194,3 +194,48 @@ def test_legacy_solver_instance_and_rank_fraction_use_metadata_only_plan():
     fraction = decompose_module(nn.Sequential(nn.Linear(6, 4), nn.Linear(4, 2)), decomposer_params={'rank': .5})
     assert [step.rank for step in fraction._fedcore_transform_plan.steps] == [2, 1]
     assert [fraction[index].U.shape[-1] for index in (0, 1)] == [2, 1]
+
+
+def test_spatial_rank_larger_than_channel_rank_roundtrips_with_batchnorm(tmp_path):
+    dense = nn.Sequential(nn.Conv2d(2, 2, 3), nn.BatchNorm2d(2)).eval()
+    source = decompose_module(copy.deepcopy(dense).double(), 'spatial', decomposer_params={'rank': 3})
+    weights = tmp_path / 'spatial.pt'
+    torch.save(source.state_dict(), weights)
+    data = torch.randn(4, 2, 5, 5, dtype=torch.float64)
+    restored = load_svd_state_dict(dense, 'spatial', weights, decomposer_params={'rank': 3})
+    assert restored[0].U.shape[-1] == 3
+    assert restored[1].num_batches_tracked.dtype == torch.int64
+    torch.testing.assert_close(restored(data), source(data))
+    assert dense[1].weight.dtype == torch.float32
+
+
+def test_checkpoint_splits_a_template_alias_and_preserves_frozen_composition(tmp_path):
+    manager = CheckpointManager(tmp_path, auto_cleanup=False)
+    dense = nn.Sequential(nn.Linear(2, 2), nn.Linear(2, 2))
+    dense[1].load_state_dict(dense[0].state_dict())
+    template = copy.deepcopy(dense)
+    template[1].weight = template[0].weight
+    independent = manager.deserialize_from_bytes(manager.serialize_to_bytes(dense), model=template)
+    assert independent[0].weight is not independent[1].weight
+    assert template[1].weight is template[0].weight
+    dense[0].weight.requires_grad_(False)
+    frozen = decompose_module(dense[0])
+    restored = manager.deserialize_from_bytes(manager.serialize_to_bytes(frozen))
+    restored.compose()
+    assert not restored.weight.requires_grad
+
+
+def test_petra_weighted_runner_rejects_resource_limit_before_copy():
+    from fedcore.experiments.protocol import CandidateSpec
+    from fedcore.experiments.runner import apply_candidate
+
+    class CannotCopy(nn.Sequential):
+        def __deepcopy__(self, _memo):
+            pytest.fail('weighted runner copied the model before preflight')
+
+    model = CannotCopy(nn.Linear(4, 4))
+    bundle = SimpleNamespace(calibration=SimpleNamespace(x=torch.ones(2, 4)))
+    protocol = SimpleNamespace(device="cpu", batch_size=1)
+    candidate = CandidateSpec("weighted_svd", {"rank": 1, "max_peak_bytes": 64, "max_workspace_bytes": 32})
+    with pytest.raises(ValueError, match="ResourceLimitExceeded"):
+        apply_candidate(model, bundle, protocol, candidate)
