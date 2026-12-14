@@ -18,7 +18,7 @@ import torch
 from .allocation import (BudgetInfeasible, CandidateOption, CandidateTable,
                          ScoreObjective, StorageCost, allocate)
 from .approximation import (ApproximationResult, NumericalDomainViolation,
-                            _finite, _matrix, _rank, _svd, solve_weighted)
+                            _finite, _is_psd_spectrum, _matrix, _rank, _svd, solve_weighted)
 from .plans import MetricPolicy
 from .statistics import (CenteredMoments, StatisticsPassport,
                          WithinGroupCovariance, _passport, _rows_weights,
@@ -274,7 +274,7 @@ def _checked_covariance(covariance, dimension):
         values, vectors = torch.linalg.eigh(c if torch.equal(c, c.T) else c*.5 + c.T*.5)
     except torch.linalg.LinAlgError as error:
         raise NumericalDomainViolation("Centered covariance eigensolve failed") from error
-    if not bool(torch.isfinite(values).all()) or float(values.min()) < -tolerance:
+    if not bool(torch.isfinite(values).all()) or not _is_psd_spectrum(values):
         raise NumericalDomainViolation("Centered covariance must be finite positive semidefinite")
     return c, values.clamp_min(0), _finite(vectors, "PCA vectors")
 
