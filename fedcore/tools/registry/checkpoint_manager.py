@@ -87,8 +87,72 @@ def _same_state_shape(actual, expected):
     return type(actual) is type(expected)
 
 
+def _alias_groups(named_objects):
+    groups = {}
+    for path, obj in named_objects:
+        groups.setdefault(id(obj), []).append(path)
+    return tuple(tuple(group) for group in groups.values() if len(group) > 1)
+
+
+def _parameter_groups(model):
+    # Distinct Parameters sharing storage are views, not ties. Cloning the state
+    # would silently separate them, and tying them would change gradient updates.
+    storages = set()
+    for parameter in model.parameters():
+        if parameter.layout != torch.strided or parameter.is_meta:
+            continue
+        pointer = parameter.untyped_storage().data_ptr()
+        if pointer:
+            key = (parameter.device, pointer)
+            if key in storages:
+                raise CheckpointError('Shared storage views require a separate checkpoint profile')
+            storages.add(key)
+    return _alias_groups(model.named_parameters(remove_duplicate=False))
+
+
+def _same_aliases(actual, expected):
+    return set(map(frozenset, actual)) == set(map(frozenset, expected))
+
+
+def _validate_topology(model, payload, state):
+    graph = payload['topology']
+    if not isinstance(graph, Mapping) or type(graph.get('version')) is not int or graph['version'] != 1:
+        raise CheckpointError('Unknown checkpoint topology version')
+    modules = dict(model.named_modules(remove_duplicate=False))
+    parameters = dict(model.named_parameters(remove_duplicate=False))
+    for field, available in (('module_aliases', modules), ('parameter_aliases', parameters)):
+        groups = graph.get(field)
+        if not isinstance(groups, (tuple, list)) or any(
+                not isinstance(group, (tuple, list)) or len(group) < 2 or
+                any(not isinstance(path, str) or path not in available for path in group)
+                for group in groups):
+            raise CheckpointError(f'Invalid checkpoint {field}')
+        paths = [path for group in groups for path in group]
+        if len(set(paths)) != len(paths):
+            raise CheckpointError(f'Overlapping checkpoint {field}')
+    if not _same_aliases(_alias_groups(modules.items()), graph['module_aliases']):
+        raise CheckpointError('Checkpoint module aliases do not match the architecture')
+    flags = payload.get('requires_grad', {})
+    for group in graph['parameter_aliases']:
+        first = state.get(group[0])
+        if not isinstance(first, torch.Tensor) or any(
+                not isinstance(state.get(path), torch.Tensor) or state[path].dtype != first.dtype or
+                not torch.equal(state[path], first) for path in group[1:]):
+            raise CheckpointError(f'Conflicting checkpoint values for tied Parameters: {group}')
+        if len({flags[path] for path in group if path in flags}) > 1:
+            raise CheckpointError(f'Conflicting requires_grad for tied Parameters: {group}')
+    return graph['parameter_aliases']
+
+
 def describe_model(model):
+    return _describe_model(model, {}, '')
+
+
+def _describe_model(model, seen, path):
     """Only encode constructors from a fixed allowlist; never arbitrary Python."""
+    if id(model) in seen:
+        return {'type': 'ModuleAlias', 'target': seen[id(model)]}
+    seen[id(model)] = path
     if type(model) in (nn.quantized.Linear, nn.quantized.dynamic.Linear):
         return {'type': 'DynamicQuantizedLinear' if type(model) is nn.quantized.dynamic.Linear else 'QuantizedLinear',
                 'args': {'in_features': model.in_features, 'out_features': model.out_features,
@@ -97,7 +161,8 @@ def describe_model(model):
         return {'type': 'Linear', 'args': {'in_features': model.in_features,
                 'out_features': model.out_features, 'bias': model.bias is not None}}
     if type(model) is nn.Sequential:
-        children = {name: describe_model(child) for name, child in model.named_children()}
+        children = {name: _describe_model(child, seen, f'{path}.{name}' if path else name)
+                    for name, child in model._modules.items() if child is not None}
         return {'type': 'Sequential', 'children': children} if all(children.values()) else None
     if type(model) in (nn.ReLU, nn.Identity, nn.Sigmoid, nn.Tanh, nn.Flatten, nn.Dropout):
         args = {}
@@ -112,13 +177,28 @@ def describe_model(model):
 
 
 def build_model(description):
+    return _build_model(description, {}, '')
+
+
+def _build_model(description, seen, path):
     if not isinstance(description, dict):
         raise CheckpointError('Architecture is missing: provide model= or model_factory=')
+    if description.get('type') == 'ModuleAlias':
+        target = description.get('target')
+        if set(description) != {'type', 'target'} or not isinstance(target, str) or target not in seen:
+            raise CheckpointError('Invalid or forward module alias reference')
+        return seen[target]
     if description.get('type') == 'Sequential':
         if not isinstance(description.get('children'), Mapping):
             raise CheckpointError('Sequential architecture requires named children')
-        return nn.Sequential(OrderedDict((name, build_model(child))
-                             for name, child in description['children'].items()))
+        model = nn.Sequential()
+        for name, child in description['children'].items():
+            if not isinstance(name, str) or not name or '.' in name or hasattr(model, name):
+                raise CheckpointError('Invalid child module name')
+            model.add_module(name, _build_model(child, seen, f'{path}.{name}' if path else name))
+        # Only completed modules may be referenced, so aliases cannot create cycles.
+        seen[path] = model
+        return model
     constructors = {name: getattr(nn, name) for name in
                     ('Linear', 'ReLU', 'Identity', 'Sigmoid', 'Tanh', 'Flatten', 'Dropout')}
     constructors.update({'QuantizedLinear': nn.quantized.Linear,
@@ -133,7 +213,9 @@ def build_model(description):
             if args.get('dtype') not in dtypes:
                 raise CheckpointError('Unsupported quantized dtype')
             args['dtype'] = dtypes[args['dtype']]
-        return constructor(**args)
+        model = constructor(**args)
+        seen[path] = model
+        return model
     except (TypeError, ValueError, RuntimeError) as error:
         raise CheckpointError(f'Invalid architecture arguments: {error}') from error
 
@@ -162,6 +244,9 @@ class CheckpointManager:
         elif isinstance(model, nn.Module):
             payload = {'format': self.FORMAT, 'version': self.VERSION,
                        'architecture': describe_model(model),
+                       'topology': {'version': 1,
+                                    'module_aliases': _alias_groups(model.named_modules(remove_duplicate=False)),
+                                    'parameter_aliases': _parameter_groups(model)},
                        'state_dict': _clone_state_value(model.state_dict()),
                        'training': {name: child.training for name, child in model.named_modules()}}
             payload['requires_grad'] = {name: param.requires_grad for name, param in model.named_parameters()}
@@ -222,16 +307,27 @@ class CheckpointManager:
         expected = candidate.state_dict()
         if not _same_state_shape(state, expected):
             raise CheckpointError('Checkpoint keys or tensor shapes do not match the architecture')
+        # A legacy state_dict may itself have a parameter named "topology".
+        has_topology = 'format' in payload and 'topology' in payload
+        aliases = _validate_topology(candidate, payload, state) if has_topology else ()
         # assign retains each tensor dtype; restoration never mutates supplied models.
         try:
             candidate.load_state_dict(state, strict=True, assign=True)
         except (RuntimeError, KeyError, TypeError, ValueError) as error:
             raise CheckpointError(f'Checkpoint weights are incompatible: {error}') from error
         candidate.to(device or 'cpu')
+        # Assignment and device conversion may each replace Parameter objects.
+        for group in aliases:
+            parameter = candidate.get_parameter(group[0])
+            for path in group[1:]:
+                owner, _, name = path.rpartition('.')
+                candidate.get_submodule(owner).register_parameter(name, parameter)
+        if has_topology and not _same_aliases(_parameter_groups(candidate), aliases):
+            raise CheckpointError('Checkpoint parameter aliases do not match the architecture')
         training = payload.get('training', {})
-        for name, child in candidate.named_modules():
+        for name, child in candidate.named_modules(remove_duplicate=False):
             child.training = training.get(name, child.training)
-        for name, param in candidate.named_parameters():
+        for name, param in candidate.named_parameters(remove_duplicate=False):
             param.requires_grad_(payload.get('requires_grad', {}).get(name, param.requires_grad))
         return candidate
 
