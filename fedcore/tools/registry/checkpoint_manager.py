@@ -331,8 +331,8 @@ class CheckpointManager:
         from fedcore.algorithm.low_rank.topology import module_paths, parameter_paths, TopologyError
         from fedcore.algorithm.low_rank.svd_tools import retie_parameters, validate_svd_parameter_types, validate_tied_state
         from fedcore.models.network_impl.decomposed_layers import IDecomposed
-        graph = payload.get('topology')
-        if graph is not None:
+        graph = payload.get('topology') if 'format' in payload else None
+        if 'format' in payload and 'topology' in payload:
             if not isinstance(graph, Mapping) or type(graph.get('version')) is not int or graph['version'] != 1:
                 raise CheckpointError('Unknown checkpoint topology version')
             paths = module_paths(candidate)
@@ -356,14 +356,24 @@ class CheckpointManager:
                     paths[owner]._modules[name] = source
                 paths = module_paths(candidate)
             params = parameter_paths(candidate)
+            trainable = payload.get('requires_grad', {})
             for group in graph['parameter_aliases']:
-                if any(params[path].shape != params[group[0]].shape for path in group):
-                    raise CheckpointError('Incompatible checkpoint parameter aliases')
+                if any(path not in params or params[path].shape != params[group[0]].shape for path in group):
+                    raise CheckpointError('Incompatible checkpoint parameter_aliases')
+                if len({trainable[path] for path in group if path in trainable}) > 1:
+                    raise CheckpointError('Conflicting requires_grad for tied Parameters')
             retie_parameters(candidate, graph['parameter_aliases'])
         try:
             topology = validate_tied_state(candidate, state)
         except TopologyError as error:
             raise CheckpointError(str(error)) from error
+        if graph is not None:
+            for field in ('module_aliases', 'parameter_aliases'):
+                actual = {frozenset(group) for group in getattr(topology, field)}
+                saved = {frozenset(group) for group in graph[field]}
+                if actual != saved:
+                    label = field.replace('_', ' ')
+                    raise CheckpointError(f'Template adds checkpoint {label} ({field})')
         expected = candidate.state_dict()
         if not _same_state_shape(state, expected):
             raise CheckpointError('Checkpoint keys or tensor shapes do not match the architecture')
@@ -381,10 +391,15 @@ class CheckpointManager:
         # assign=True and device conversion may each replace Parameter objects.
         retie_parameters(candidate, topology.parameter_aliases)
         training = payload.get('training', {})
-        for name, child in candidate.named_modules():
+        for name, child in candidate.named_modules(remove_duplicate=False):
             child.training = training.get(name, child.training)
-        for name, param in candidate.named_parameters():
+        for name, param in candidate.named_parameters(remove_duplicate=False):
             param.requires_grad_(payload.get('requires_grad', {}).get(name, param.requires_grad))
+        for layer in candidate.modules():
+            if isinstance(layer, IDecomposed):
+                layer._weight_requires_grad = any(
+                    parameter.requires_grad for parameter in (layer.weight, layer.U, layer.S, layer.Vh)
+                    if parameter is not None)
         return candidate
 
     def load_from_file(self, checkpoint_path, device=None, *, model=None, model_factory=None):
