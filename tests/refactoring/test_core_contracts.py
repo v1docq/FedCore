@@ -530,18 +530,24 @@ def test_setitem_accepts_valid_union_changes_and_rejects_invalid():
         config['value'] = 'bad'
 
 
-def test_actual_evolutionary_fit_with_small_local_search(tmp_path, isolated_registry, monkeypatch):
+@pytest.mark.parametrize('n_jobs', [1, 2])
+def test_actual_evolutionary_fit_with_small_local_search(tmp_path, isolated_registry, monkeypatch, n_jobs):
     import distributed
     monkeypatch.setattr(distributed, 'LocalCluster', FakeResource)
     monkeypatch.setattr(distributed, 'Client', FakeResource)
     model = identity_model()
-    api = FedCore(configuration(model, tmp_path))
+    external = FakeResource() if n_jobs == 2 else None
+    api = FedCore(configuration(model, tmp_path), dask_client=external)
     settings = api.manager.automl_config.fedot_config
     settings.timeout = 0.05
     settings.pop_size = 2
-    settings.n_jobs = 1
+    settings.n_jobs = n_jobs
     settings.available_operations = ['training_model']
     api.manager.learning_config.peft_strategy_params.epochs = 0
+    originals = {key: getattr_static(*key) for key in FEDOT_METHOD_TO_REPLACE}
     result = api.fit(dataset(model))
+    assert all(getattr_static(*key) is value for key, value in originals.items())
+    if external is not None:
+        assert external.closed == 0
     assert result is not None and isinstance(api.compressed_model, nn.Module)
     assert api.get_report(dataset(model)).loc['MulticlassAccuracy__2', (0, 'change')] == 0
