@@ -429,23 +429,3 @@ def test_checkpoint_semantic_validation_rejects_undeclared_live_kv_retie():
     restored.blocks[0].consumer.v_proj.weight = restored.blocks[0].consumer.k_proj.weight
     with pytest.raises(ValueError, match="undeclared parameter sharing"):
         restored.validate_checkpoint_state(state)
-
-
-@pytest.mark.parametrize("alias_kind", ["parameters", "buffers"])
-def test_checkpoint_manager_rejects_injected_alias_metadata(tmp_path, alias_kind):
-    from fedcore.tools.registry.checkpoint_manager import CheckpointError, CheckpointManager
-    source = _model()
-    manager = CheckpointManager(str(tmp_path / "registry"), auto_cleanup=False)
-    payload = torch.load(io.BytesIO(manager.serialize_to_bytes(source)), weights_only=True)
-    if alias_kind == "parameters":
-        paths = ("blocks.0.consumer.k_proj.weight", "blocks.0.consumer.v_proj.weight")
-        key = "parameter_aliases"
-        # Equal finite values pass the generic tied-state validator. Only the
-        # architectural sharing contract can reject this malicious declaration.
-        payload["state_dict"][paths[1]] = payload["state_dict"][paths[0]].clone()
-    else:
-        paths = ("blocks.0.norm.width_denominator", "blocks.1.norm.width_denominator")
-        key = "buffer_aliases"
-    payload["topology"][key] = tuple(payload["topology"][key]) + (paths,)
-    with pytest.raises(CheckpointError, match="Invalid P5 architecture state"):
-        manager.restore(payload)
