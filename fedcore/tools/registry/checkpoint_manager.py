@@ -372,7 +372,8 @@ class CheckpointManager:
                 actual = {frozenset(group) for group in getattr(topology, field)}
                 saved = {frozenset(group) for group in graph[field]}
                 if actual != saved:
-                    raise CheckpointError(f'Template adds checkpoint {field.replace(chr(95), chr(32))} ({field})')
+                    label = field.replace('_', ' ')
+                    raise CheckpointError(f'Template adds checkpoint {label} ({field})')
         expected = candidate.state_dict()
         if not _same_state_shape(state, expected):
             raise CheckpointError('Checkpoint keys or tensor shapes do not match the architecture')
