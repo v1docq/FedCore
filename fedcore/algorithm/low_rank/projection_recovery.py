@@ -94,7 +94,7 @@ class PELARecoveryObjective:
         def hook(_module,_inputs,output):
             if path in values or not isinstance(output,torch.Tensor) or not output.numel() or not bool(torch.isfinite(output).all()):
                 raise NumericalDomainViolation("PELA needs one finite tensor feature per mapped block per forward")
-            values[path] = output.detach() if detach else output
+            values[path] = output.detach().clone() if detach else output.clone()
         return hook
 
     def __enter__(self):
