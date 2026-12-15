@@ -96,8 +96,8 @@ def collect_empirical_gradient_squares(model, target_paths, examples, loss_fn,
                     masked += 1
                     continue
                 with torch.enable_grad():
-                    prediction = work(inputs[index:index + 1].detach())
-                    raw_loss = loss_fn(prediction, labels[index:index + 1].detach())
+                    prediction = work(inputs[index:index + 1].detach().clone())
+                    raw_loss = loss_fn(prediction, labels[index:index + 1].detach().clone())
                     if (not isinstance(raw_loss, torch.Tensor) or not raw_loss.numel()
                             or raw_loss.device.type != "cpu" or not bool(torch.isfinite(raw_loss).all())
                             or raw_loss.is_complex() or not raw_loss.requires_grad):
