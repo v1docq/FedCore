@@ -134,3 +134,40 @@ def test_negative_and_nonfinite_admission_policy_are_refused():
     for params in ({"timeout_seconds": float("inf")}, {"interval_seconds": 0}, {"consecutive": 0}):
         with pytest.raises(ProtocolError):
             packet.AdmissionPolicy(**params)
+
+
+def test_pilot_completeness_and_actual_preflight_budget():
+    plan = [asdict(session) for session in packet.pilot_schedule()]
+    pilot = {"sessions": [{"status": "succeeded", "job": job} for job in plan],
+             "attempts": [{"session_id": job["session_id"], "status": "succeeded", "returncode": 0,
+                           "violation": None, "elapsed_seconds": 1.} for job in plan],
+             "charged_seconds": 8., "compute_estimates_by_repeats": {"100": 7100.}}
+    packet.require_complete_pilot(pilot)
+    assert packet.projected_compute(pilot, 100, 550.) == 7350.
+    with pytest.raises(ProtocolError, match="eight distinct"):
+        packet.require_complete_pilot(dict(pilot, sessions=pilot["sessions"][:-1]))
+    with pytest.raises(ProtocolError, match="eight distinct"):
+        packet.require_complete_pilot(dict(pilot, sessions=[pilot["sessions"][0]] * 8))
+    with pytest.raises(ProtocolError, match="charge differs"):
+        packet.require_complete_pilot(dict(pilot, charged_seconds=6.))
+
+
+def test_torchscript_file_cannot_attest_to_different_weights(tmp_path):
+    import torch
+
+    model = torch.nn.Linear(2, 1)
+    path = tmp_path / "model.pt"
+    torch.jit.save(torch.jit.script(model), str(path))
+    state = model.state_dict()
+    packet.check_script_checkpoint(path, state)
+    with pytest.raises(ProtocolError, match="state differs"):
+        packet.check_script_checkpoint(path, dict(state, weight=state["weight"] + 1))
+
+
+def test_analysis_rejects_different_warmup_policy():
+    from scripts.analyze_svd_second_package import check_raw_timing
+
+    policy = {"warmup": 50, "minimum_warmup_seconds": .2, "maximum_warmup_calls": 100000}
+    job = dict(policy, warmup=51)
+    with pytest.raises(ValueError, match="warmup differs"):
+        check_raw_timing({"timing": policy}, [{"job": job}])
