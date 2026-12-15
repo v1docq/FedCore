@@ -1,6 +1,7 @@
 """Independent numerical and lifecycle oracles for bounded Dobi-SVD."""
 from copy import deepcopy
 from dataclasses import asdict
+import hashlib
 import io
 import json
 
@@ -300,3 +301,14 @@ def test_reused_layer_and_aliases_are_explicitly_refused():
     objective = prepare_dobi(Reused(), ["linear"], DobiSVD())
     with objective, pytest.raises(NumericalDomainViolation, match="exactly once"):
         objective(objective.model, _rows(), _rows())
+
+
+def test_dobi_export_records_original_batches_with_inplace_prefix():
+    model = nn.Sequential(nn.LeakyReLU(.5, inplace=True), _linear())
+    objective = prepare_dobi(model, ["1"], DobiSVD(initial_fraction=.5))
+    data = _rows()
+    original = data.clone()
+    record = objective.finalize(model, data, 3)
+    assert record["calibration_batch_sha256"] == [
+        hashlib.sha256(batch.numpy().tobytes()).hexdigest() for batch in original.split(3)]
+    torch.testing.assert_close(data, original, rtol=0, atol=0)
