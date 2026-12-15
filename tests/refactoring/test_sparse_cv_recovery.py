@@ -1,6 +1,7 @@
 """CPU contracts for the fixed recovery/extra-BN matrix; no training launch."""
 import copy
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -12,7 +13,8 @@ import pytest
 from fedcore.experiments import cv_sparse_recovery as module
 
 
-RESULTS = Path(__file__).resolve().parents[2]/'docs/svd_compression/results'
+RESULTS = Path(os.environ.get(
+    'FEDCORE_A100_TEST_ARCHIVES', Path(__file__).resolve().parents[2]/'docs/svd_compression/results'))
 
 
 def miniature_parents(tmp_path, monkeypatch):
