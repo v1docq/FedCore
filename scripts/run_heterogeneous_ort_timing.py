@@ -13,7 +13,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from fedcore.experiments.heterogeneous_local import publish, sha  # noqa: E402
+from fedcore.experiments.heterogeneous_local import RECOVERY_UPDATES, publish, sha  # noqa: E402
 
 
 def _read(path):
@@ -41,13 +41,16 @@ def _pilot_attempt(name, row, quality_context, receipt_roots):
         return "late_or_incomplete"
     candidates = [Path(manifest).parent.parent / "receipt.json", *(root / name / "receipt.json" for root in receipt_roots)]
     prior = row.get("prior_receipt_sha")
+    expected_updates = 0 if name == "S0" else RECOVERY_UPDATES
     for path in dict.fromkeys(candidates):
-        if not path.is_file():
+        if path.parent.name != name or not path.is_file():
             continue
         receipt, digest = _read_receipt(path)
         if prior is not None and digest != prior:
             continue
         if (receipt.get("status") != "succeeded" or receipt.get("validation_identity") != quality_context
+                or any(type(receipt.get(key)) is not int or receipt[key] != expected_updates
+                       for key in ("sgd_attempted", "sgd_completed"))
                 or receipt.get("validation_rows") != 4000 or row.get("quality", {}).get("rows") != 4000
                 or any(key not in row or receipt.get(key) != row[key]
                        for key in ("manifest_sha", "bytes", "quality", "workflow"))):
@@ -68,8 +71,44 @@ def _admitted_package(pilot, name, receipt_roots):
     return _package(row)
 
 
+def _window_receipt(directory, window, completed):
+    from fedcore.experiments.heterogeneous_ort_timing import MODES
+
+    admission_path = directory / "admission.json"
+    if not admission_path.is_file():
+        return None
+    admission, profile = _read(admission_path), _read(directory / "profile.json")
+    if admission["window"] != window:
+        raise ValueError("The timing receipt belongs to a different window")
+    metrics = {metric: _read(directory / f"batch-{batch}.json") for batch, metric in MODES.items()
+               if (directory / f"batch-{batch}.json").is_file()}
+    final = directory / "window.json"
+    completed = completed and final.is_file() and _read(final) == dict(
+        profile_id=profile["id"], pid=admission["pid"], metrics=metrics)
+    return dict(admission=admission, profile=profile, metrics=metrics, completed=completed)
+
+
+def _verified_timing(path, timing):
+    from fedcore.experiments.heterogeneous_ort_timing import combine_windows
+
+    config_path = path.parent / "config.json"
+    if not config_path.is_file():
+        return dict(timing, profile=None)
+    config, digest = _read_receipt(config_path)
+    if (digest != timing["config_sha256"] or config["packages"] != timing["packages"]
+            or config["pilot_sha256"] != timing["pilot_sha256"]):
+        raise ValueError("The timing configuration differs from its sealed summary")
+    windows = []
+    for index in (1, 2):
+        evidence = _window_receipt(path.parent / f"window-{index}", index,
+                                   timing["windows"].get(str(index)) == "completed")
+        if evidence is not None:
+            windows.append(evidence)
+    return dict(timing, **combine_windows(windows, config=config))
+
+
 def _run(args):
-    from fedcore.experiments.heterogeneous_ort_timing import CALLS_PER_SIDE, MODES, combine_windows, protocol
+    from fedcore.experiments.heterogeneous_ort_timing import CALLS_PER_SIDE, combine_windows, protocol
 
     if not math.isfinite(args.seconds) or not 0 < args.seconds <= 2700:
         raise ValueError("One timing profile requires a positive deadline of at most 2700 seconds")
@@ -120,20 +159,11 @@ def _run(args):
             failures[window] = _read(failure_path)
         evidence = [*directory.glob("*.jsonl"), *directory.glob("ort-*.json")]
         raw_logs[window] = {path.relative_to(output).as_posix(): sha(path) for path in evidence}
-        if (directory / "admission.json").exists():
-            admission = _read(directory / "admission.json")
-            profile = _read(directory / "profile.json")
-            if admission["window"] != window:
-                raise ValueError("The timing receipt belongs to a different window")
-            metrics = {metric: _read(directory / f"batch-{batch}.json") for batch, metric in MODES.items()
-                       if (directory / f"batch-{batch}.json").exists()}
-            final_path = directory / "window.json"
-            completed = statuses[window] == "completed" and final_path.is_file()
-            if completed:
-                completed = _read(final_path) == dict(profile_id=profile["id"], pid=admission["pid"], metrics=metrics)
-            if not completed and statuses[window] == "completed":
+        evidence = _window_receipt(directory, window, statuses[window] == "completed")
+        if evidence is not None:
+            if not evidence["completed"] and statuses[window] == "completed":
                 statuses[window] = "completion_receipt_missing_or_changed"
-            windows.append(dict(admission=admission, profile=profile, metrics=metrics, completed=completed))
+            windows.append(evidence)
     result = dict(schema="heterogeneous_ort_timing_v1", packages=config["packages"],
                   pilot_sha256=config["pilot_sha256"], config_sha256=sha(config_path), windows=statuses,
                   window_failures=failures, raw_logs=raw_logs,
@@ -150,10 +180,12 @@ def _select(args):
     rows = pilot["rows"]
     baseline, control = (_admitted_package(pilot, name, args.receipt_root) for name in ("S0", "dense_recovery"))
     timing, timing_sha = _read_receipt(args.timing) if args.timing else ({}, None)
-    timing_profile = timing.get("profile")
     if timing and (timing["schema"] != "heterogeneous_ort_timing_v1"
                    or timing["pilot_sha256"] != pilot_sha):
         raise ValueError("The timing receipt must belong to the same frozen pilot")
+    if timing:
+        timing = _verified_timing(args.timing, timing)
+    timing_profile = timing.get("profile")
     if timing_profile and timing_profile["provider"] != CPU:
         raise ValueError("The pilot Vsearch receipt is for ORT CPU")
     hardware = timing_profile["id"] if timing_profile else "onnxruntime_cpu_quality"
@@ -164,6 +196,7 @@ def _select(args):
     profile = ObjectiveProfile(hardware, control.backend, quality_context, max(0., quality["accuracy"] - .02),
                                quality["cross_entropy"] + .05, objectives)
     candidates = []
+    timing_arms = {"dense_recovery": "dense", "uniform_P_SVD_Q": "hybrid"}
     for name, row in rows.items():
         rejection = _pilot_attempt(name, row, quality_context, args.receipt_root)
         if rejection is not None:
@@ -172,7 +205,8 @@ def _select(args):
             continue
         package = _package(row)
         quality = row.get("quality", {})
-        p95, throughput = package_timing(timing, package, hardware)
+        p95, throughput = package_timing(timing if name in timing_arms else {}, package, hardware,
+                                         arm=timing_arms.get(name))
         candidates.append(CandidateMeasurement(name, package, hardware, "Vsearch", quality_context,
                                                True, True,
                                                quality.get("cross_entropy"), quality.get("accuracy"), p95, throughput))

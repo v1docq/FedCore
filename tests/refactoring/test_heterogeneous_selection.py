@@ -10,7 +10,7 @@ from fedcore.algorithm.heterogeneous.selection import (
 
 
 def test_selection_uses_real_deploy_cost_and_excludes_partial_searches():
-    result = dict(status='succeeded',charged_evaluations=64,finite_archive=[
+    result = dict(status='succeeded',charged_evaluations=64,report_archive=[
         dict(quality=.1,cost=60.,canonical_attempt_key='large',workflow_fingerprint='large',quality_accepted=True,genotype={}),
         dict(quality=.2,cost=40.,canonical_attempt_key='fit',workflow_fingerprint='fit',quality_accepted=True,genotype={})])
     selected = select_finalist(result,baseline_bytes=100)
@@ -108,12 +108,17 @@ def test_legacy_trace_recovers_a_feasible_point_previously_dominated_by_rejected
     good = dict(quality=.2, cost=40, workflow_fingerprint="good", quality_accepted=True, genotype={})
     bad = dict(quality=.1, cost=20, workflow_fingerprint="bad", quality_accepted=False, genotype={})
     late = dict(quality=.05, cost=10, workflow_fingerprint="late", quality_accepted=True, genotype={})
-    trace = [dict(row, event="evaluated", outcome="GrammarFitness", fitness=[row["quality"], row["cost"]],
+    trace = [dict(row, event="evaluated", attempt_id=index, outcome="GrammarFitness", fitness=[row["quality"], row["cost"]],
                   completed_within_deadline=row is not late)
-             for row in (good, bad, late)]
+             for index, row in enumerate((good, bad, late), 1)]
     old = dict(status="succeeded", charged_evaluations=3, finite_archive=[bad], trace=trace)
     assert select_finalist(old, baseline_bytes=100, attempt_limit=3).identity == "good"
     assert selection_archive(old).source == "recovered_from_complete_trace"
     assert selection_archive(dict(old, trace=[])).source == "legacy_front_missing_eligible_points_possible"
+    missing_outcome = {key: value for key, value in trace[1].items() if key != "outcome"}
+    for incomplete in ([], [trace[0], missing_outcome, trace[2]], [trace[0], trace[0], trace[2]]):
+        selection = select_finalist(dict(old, trace=incomplete), baseline_bytes=100, attempt_limit=3)
+        assert isinstance(selection, IncompleteSearch)
+        assert compare_report_pair(NoFeasibleFinalist(), selection)["e2_win"] is None
     assert isinstance(select_finalist(dict(old, report_archive=[]), baseline_bytes=100, attempt_limit=3),
                       NoFeasibleFinalist)

@@ -253,7 +253,8 @@ def pilot_resume_prefix(work):
         rows[name] = row
         _check_artifact(row, pilot_root=work)
         receipt = json.loads((work / name / "receipt.json").read_text(encoding="utf-8"))
-        if receipt["status"] != "succeeded" or receipt["manifest_sha"] != row["manifest_sha"]:
+        keys = ("manifest_sha", "bytes", "quality", "workflow")
+        if receipt["status"] != "succeeded" or any(receipt[key] != row[key] for key in keys):
             raise ValueError("The saved pilot cycle receipt differs")
     failed = json.loads((work / "Q_only" / "receipt.json").read_text(encoding="utf-8"))
     message = failed.get("failure", {}).get("message", "")

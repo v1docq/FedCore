@@ -32,6 +32,13 @@ jobs:
           python -m pip install torch==2.2.0 torchvision==0.17.0 --index-url https://download.pytorch.org/whl/cpu
           python -m pip install -e ".[test,experiments]"
           python -m pip check
+      - name: Restore pinned A100 test fixtures
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP fedcore-a100-test-archives
+          python scripts/restore_a100_test_fixtures.py $archive
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "FEDCORE_A100_TEST_ARCHIVES=$archive" >> $env:GITHUB_ENV
       - name: Collect autonomous CPU suite
         run: python -m pytest --collect-only -q tests/refactoring tests/petra tests/unit/algorithm/low_rank tests/unit/low_rank/test_statistical_profiles.py tests/unit/low_rank/test_statistical_collectors.py
       - name: Run autonomous CPU suite
@@ -67,6 +74,13 @@ jobs:
           python -m pip install torch==2.2.0 torchvision==0.17.0 --index-url https://download.pytorch.org/whl/cpu
           python -m pip install -e ".[test,export,service,experiments]"
           python -m pip check
+      - name: Restore pinned A100 test fixtures
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP fedcore-a100-test-archives
+          python scripts/restore_a100_test_fixtures.py $archive
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "FEDCORE_A100_TEST_ARCHIVES=$archive" >> $env:GITHUB_ENV
       - name: Run CPU regressions with actual export and service integrations
         run: python -m pytest -q tests/refactoring tests/petra tests/unit/algorithm/low_rank tests/unit/low_rank/test_statistical_profiles.py tests/unit/low_rank/test_statistical_collectors.py
 
