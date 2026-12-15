@@ -116,11 +116,16 @@ def test_drone_time_product_identity_does_not_claim_error_independence():
 
 def test_drone_first_accepted_grid_rank_uses_current_graph_and_actual_remaining_cost():
     op=RankOperatorCost("one",(3,4),3)
-    grid=(1,2,3); data=observations((op,),{"one":grid},score_name="validation_loss",graph_version="after_step1")
+    grid=(1,2,3); data=observations((op,),{"one":grid},score_name="validation_loss",graph_version="after_step1",family="drone")
     data=tuple(replace(e,score=score) for e,score in zip(data,(1.4,1.05,1.01)))
     allowance=drone_time_allowances({"one":1.},.1)[0]
     kwargs=dict(reference_loss=1.,baseline_id="trained0",checkpoint_id="checkpoint0",
                 graph_version="after_step1",statistics_id="stats0",budget=25)
+    afm = observations((op,), {"one":grid}, score_name="validation_loss", graph_version="after_step1")
+    with pytest.raises(ValueError, match="scheduled candidate"):
+        select_drone_step(op, grid, afm, allowance, **kwargs)
+    with pytest.raises(ValueError, match="method options"):
+        select_drone_step(op, grid, data, allowance, method_options={"rcond": .1}, **kwargs)
     selected=select_drone_step(op,grid,data,allowance,**kwargs)
     assert selected.candidate.parameters["ranks"]["one"]==2
     assert selected.evidence["observed_candidate_loss"]==1.05
@@ -158,11 +163,13 @@ def test_byte_budget_is_emitted_with_its_own_interpreter_key():
     data=tuple(replace(e,cost=exact_unique_cost(operators[0].storages(e.rank),"bytes"))
                for e in observations(operators,grid,score_name="validation_loss",family="asvd"))
     allowance=drone_time_allowances({"one":1.},.1)[0]
+    drone = tuple(replace(e, cost=exact_unique_cost(operators[0].storages(e.rank), "bytes"))
+                  for e in observations(operators, grid, score_name="validation_loss", family="drone"))
     operations=(
         lambda:select_isolated_ranks("asvd",operators,grid,data,112,unit="bytes").candidate,
         lambda:rank_search_space("bolaco",operators,grid,budget=112,unit="bytes")[0][-1],
         lambda:select_v2_ranks(operators,{"one":2.},{"Query":("one",)},.3,112,unit="bytes").candidate,
-        lambda:select_drone_step(operators[0],grid["one"],data,allowance,reference_loss=1.,baseline_id="trained0",
+        lambda:select_drone_step(operators[0],grid["one"],drone,allowance,reference_loss=1.,baseline_id="trained0",
                                checkpoint_id="checkpoint0",graph_version="graph0",statistics_id="stats0",budget=112,unit="bytes").candidate,
     )
     for operation in operations:

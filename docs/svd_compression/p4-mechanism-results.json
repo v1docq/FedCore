@@ -6,6 +6,7 @@
   "python": "3.10.0",
   "torch": "2.2.0+cu121",
   "device": "cpu",
+  "source_revision": "d269e0fde7b422ad7eca98fc1f0a364d677b698c",
   "source_hash_convention": "SHA256 of canonical Git blob bytes (LF)",
   "source_sha256": {
     "examples/low_rank_ann/p4_profiles.py": "83be5d68dd9c2dd9c4526218e9530705b08a588576241ec2131431ba982092ef",
