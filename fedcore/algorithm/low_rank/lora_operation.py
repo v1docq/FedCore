@@ -37,6 +37,8 @@ class BaseLoRA(BaseCompressionModel):
     _apply_lora_to_model=_apply_lora_custom
 
     def fit(self,input_data):
+        self._reset_fit_models()
+        self.history = []
         source=getattr(input_data,'model',None)
         if source is None:source=getattr(input_data,'target',None)
         if not isinstance(source,nn.Module):raise TypeError('LoRA requires a local nn.Module')
