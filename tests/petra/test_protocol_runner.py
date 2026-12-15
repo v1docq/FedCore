@@ -44,6 +44,19 @@ def protocol(**overrides):
                               quality_tolerance=1.0, **overrides)
 
 
+@pytest.mark.parametrize("first_id", [-1, -0.5, True, 2**63])
+def test_bolaco_candidate_requires_integer_group_ids(first_id):
+    source = bundle()
+    candidate = CandidateSpec("bolaco", {"rank": 1, "target_paths": ["0"],
+        "finetune_epochs": 0, "group_ids": [first_id, 2, 2, -1] * 3})
+    if type(first_id) is int and first_id == -1:
+        _, evidence = apply_candidate(source.original_model, source, protocol(), candidate)
+        assert evidence["method_transform"]["layers"][0]["numerics"]["group_ids"] == ["-1", "2"]
+    else:
+        with pytest.raises(ProtocolError, match="integer group_ids"):
+            apply_candidate(source.original_model, source, protocol(), candidate)
+
+
 def test_independent_units_partition_determinism_and_conservation():
     ids = tuple(f"sample-{index}" for index in range(20))
     units = tuple(f"client-{index // 2}" for index in range(20))
@@ -95,6 +108,38 @@ def test_reordered_labels_reduce_quality_and_causal_loss_shifts_tokens():
     assert float(task_loss(logits, labels, "language_model")) < 1e-5
     with pytest.raises(ProtocolError, match="nonpadding"):
         task_loss(logits, torch.full_like(labels, -100), "language_model")
+
+
+def test_artifact_scoring_cannot_mutate_the_frozen_split(tmp_path):
+    from fedcore.experiments.measurement import file_hash
+    class Inplace(nn.Module):
+        def forward(self, x):
+            return x.add_(1)
+
+    source = bundle()
+    runner = ExperimentRunner(source, protocol(), tmp_path / 'run')
+    path = tmp_path / 'inplace.pt'
+    with path.open('wb') as stream:
+        torch.jit.save(torch.jit.script(Inplace()), stream)
+    artifact = {'format': 'torchscript', 'device': 'cpu', 'path': str(path), 'sha256': file_hash(path)}
+    expected = source.test.x + 1
+    for _ in range(2):
+        output = tmp_path / 'predictions.pt'
+        runner._artifact_quality(artifact, source.test, output)
+        source.test.verify_integrity()
+        torch.testing.assert_close(torch.load(output, weights_only=True)['predictions'], expected)
+
+
+@pytest.mark.parametrize('search', [False, True])
+def test_candidate_plans_do_not_republish_redacted_parameters(search, tmp_path):
+    from fedcore.experiments import SearchConfig
+    runner = ExperimentRunner(bundle(), protocol(), tmp_path / 'run')
+    candidates = (CandidateSpec('unsupported', {'nested': {'api_key': 'private-marker'}}),)
+    result = runner.search(candidates, SearchConfig(method='random')) if search else runner.run(candidates)
+    plan = result['search']['space'] if search else result['candidate_plan']
+    assert plan[0]['parameters']['nested']['api_key'] == '[redacted]'
+    for name in ('manifest.json', 'attempts.jsonl'):
+        assert 'private-marker' not in (runner.output_dir / name).read_text(encoding='utf-8')
 
 
 def test_public_runner_trains_clones_records_failure_and_safe_replay(tmp_path):

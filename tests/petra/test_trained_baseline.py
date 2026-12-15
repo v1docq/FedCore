@@ -32,14 +32,20 @@ def test_checkpoint_reuse_does_not_train_and_returns_independent_state(tmp_path,
     assert model_state_hash(source.original_model) == initial
 
 
-@pytest.mark.parametrize('change', ['initial', 'train', 'validation', 'calibration', 'seed', 'epochs', 'batch', 'lr', 'environment'])
+@pytest.mark.parametrize('change', ['initial', 'frozen', 'buffer', 'train', 'validation', 'calibration', 'seed', 'epochs', 'batch', 'lr', 'environment'])
 def test_checkpoint_provenance_rejects_relevant_changes(tmp_path, change):
     source, settings = bundle(), protocol()
+    if change == 'buffer':
+        source.original_model[0].register_buffer('shift', torch.zeros(1), persistent=False)
     _, record = prepare_baseline(source, settings, tmp_path / 'common', environment={'version': 'one'})
     environment = {'version': 'one'}
     if change == 'initial':
         with torch.no_grad():
             next(source.original_model.parameters()).add_(1)
+    elif change == 'frozen':
+        source.original_model[0].requires_grad_(False)
+    elif change == 'buffer':
+        source.original_model[0].shift.add_(1)
     elif change in ('train', 'validation', 'calibration'):
         split = getattr(source, change)
         source = replace(source, **{change: replace(split, x=split.x + .1)})

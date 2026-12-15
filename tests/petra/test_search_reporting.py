@@ -103,8 +103,21 @@ def comparison_manifest(method, seed, hv, *, engine_status="succeeded", feasible
             "environment": {"source_sha256": "code"}, "baseline_training": {"state_sha256": f"trained-{seed}"},
             "protocol": {"seed": seed, "repeat_seeds": [seed], "device": "cpu"},
             "candidates": [baseline, candidate],
-            "search": {"status": engine_status, "configuration": {"method": method, "seed": seed, "max_evaluations": 4, "max_seconds": 60}},
+            "search": {"status": engine_status, "space": [candidate["configuration"]],
+                       "configuration": {"method": method, "seed": seed, "max_evaluations": 4, "max_seconds": 60}},
             "selection": {"hypervolume": hv, "feasible_ids": ["baseline", "candidate"] if feasible else ["baseline"]}}
+
+
+def test_paired_search_space_is_required_and_order_independent():
+    left, right = [comparison_manifest(method, 5, 1.) for method in ('random', 'evolution')]
+    left['search']['space'].append(CandidateSpec('train', {'epochs': 3}).to_dict())
+    with pytest.raises(ProtocolError, match='candidate space'):
+        compare_search_runs([left, right])
+    right['search']['space'] = left['search']['space'][::-1]
+    assert compare_search_runs([left, right])['comparisons'][0]['paired_seeds'] == [5]
+    del right['search']['space']
+    with pytest.raises(ProtocolError, match='candidate space'):
+        compare_search_runs([left, right])
 
 
 def test_paired_seeds_bootstrap_grouping_failures_and_baseline_exclusion():
