@@ -132,6 +132,17 @@ def _descriptor(path, layer):
         padding_mode=getattr(layer, 'padding_mode', 'zeros'))
 
 
+def _collection_budget(descriptor, workspace, batch_bytes):
+    width = math.prod(descriptor.shape[1:])
+    # Previous Gram, chunk product and accumulated Gram coexist with the
+    # private input batch. Reserve FP64 transfer, conversion, weights and product.
+    remaining = workspace - batch_bytes - 3 * descriptor.groups * width * width * 8
+    row_bytes = 4 * descriptor.groups * width * 8
+    if remaining < row_bytes:
+        raise WeightedProfileError('ResourceLimitExceeded: Gram accumulation exceeds workspace')
+    return remaining, row_bytes
+
+
 def _patch_rows(layer, value, workspace):
     """Yield group-local rows with the exact numeric convolution geometry."""
     if isinstance(layer, nn.Linear):
@@ -272,8 +283,7 @@ def transform_weighted(model, calibration, *, rank=None, rank_ratio=None,
             max_peak_bytes=max_peak_bytes)
         if isinstance(preflight, ResourceLimitExceeded):
             raise WeightedProfileError(f'ResourceLimitExceeded: requires {preflight.required_bytes} bytes')
-        if 3 * descriptor.groups * width * width * 8 > max_workspace_bytes:
-            raise WeightedProfileError('ResourceLimitExceeded: Gram accumulation exceeds workspace')
+        _collection_budget(descriptor, max_workspace_bytes, calibration_batch_bytes)
     if not _finite_observations(calibration):
         raise WeightedProfileError('Calibration requires finite observations')
     checkpoint_id, data_id = _fingerprint(model, calibration, graph_version)
@@ -311,7 +321,8 @@ def transform_weighted(model, calibration, *, rank=None, rank_ratio=None,
                     locations = math.prod((value.shape[i + 2] + 2 * layer.padding[i] - layer.dilation[i] *
                         (layer.kernel_size[i] - 1) - 1) // layer.stride[i] + 1 for i in range(value.ndim - 2))
                     patch_reserve = 2 * max(0, locations) * width * descriptor.groups * value.element_size()
-                rows_per_chunk = max(1, min(1024, max_workspace_bytes // max(1, 4 * width * descriptor.groups * 8)))
+                remaining, row_bytes = _collection_budget(descriptor, max_workspace_bytes, calibration_batch_bytes)
+                rows_per_chunk = min(1024, remaining // row_bytes)
                 memory = plan_statistics_memory(width, rows_per_chunk, groups=descriptor.groups, operator_rows=out,
                     model_bytes=2 * model_bytes + input_bytes, replacement_bytes=prepared_bytes,
                     forward_bytes=calibration_batch_bytes + 2 * value.numel() * value.element_size() + patch_reserve,
@@ -320,9 +331,13 @@ def transform_weighted(model, calibration, *, rank=None, rank_ratio=None,
                     raise WeightedProfileError(f'ResourceLimitExceeded: requires {memory.required_bytes} bytes')
                 layer_peak = max(layer_peak, memory.peak_bytes)
                 max_estimate = max(max_estimate, memory.peak_bytes)
-                for grouped in _patch_rows(layer, value, max_workspace_bytes - batch.numel() * batch.element_size()):
+                for grouped in _patch_rows(layer, value, remaining - row_bytes):
+                    # A Linear view is free. A reshape copy or convolution
+                    # patches stay live throughout the chunk updates.
+                    copied = grouped[0].untyped_storage()._cdata != value.untyped_storage()._cdata
+                    available = remaining - (patch_reserve if copied else 0)
                     for group, rows in enumerate(grouped):
-                        for chunk in rows.split(rows_per_chunk):
+                        for chunk in rows.split(min(rows_per_chunk, available // row_bytes)):
                             states[group] = update_second_moment(states[group], chunk)
             stage = time.perf_counter()
             handle = layer.register_forward_pre_hook(capture)

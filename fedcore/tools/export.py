@@ -96,9 +96,26 @@ def _publish(temporary, path, spec, backend):
         raise ExportError("invalid_artifact", backend, "Exporter produced an empty artifact")
     meta = path.with_suffix(path.suffix + ".json")
     meta_temporary = temporary.with_suffix(temporary.suffix + ".json")
-    meta_temporary.write_text(json.dumps({"format": backend, "input_spec": spec, "torch_version": torch.__version__}, indent=2), encoding="utf-8")
-    os.replace(temporary, path)
-    os.replace(meta_temporary, meta)
+    try:
+        # Publish the small sidecar first so a locked JSON file never displaces
+        # a working model. Restore the previous sidecar if the model is locked.
+        previous = meta.read_bytes() if meta.exists() else None
+        meta_temporary.write_text(json.dumps({"format": backend, "input_spec": spec,
+                                              "torch_version": torch.__version__}, indent=2), encoding="utf-8")
+        os.replace(meta_temporary, meta)
+        try:
+            os.replace(temporary, path)
+        except OSError:
+            if previous is None:
+                meta.unlink(missing_ok=True)
+            else:
+                meta_temporary.write_bytes(previous)
+                os.replace(meta_temporary, meta)
+            raise
+    except OSError as error:
+        raise ExportError("publication_failed", backend, "Cannot publish the model and metadata", (str(error),)) from error
+    finally:
+        meta_temporary.unlink(missing_ok=True)
     return path
 
 
@@ -121,9 +138,10 @@ def export_to_torchscript(model: nn.Module, output_path: PathLike, example_input
                     loaded = torch.jit.load(stream, map_location=example_input.device).eval()
                 with torch.inference_mode():
                     _same_output(loaded(example_input), expected)
-                return _publish(temporary, path, spec, "torchscript")
             except Exception as error:
                 failures.append(f"{type(error).__name__}: {error}")
+                continue
+            return _publish(temporary, path, spec, "torchscript")
         raise ExportError("compilation_failed", "torchscript", "Both TorchScript scripting and tracing failed", failures)
     finally:
         temporary.unlink(missing_ok=True)

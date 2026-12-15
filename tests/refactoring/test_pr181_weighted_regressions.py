@@ -76,3 +76,14 @@ def test_simultaneous_replacements_refuse_cycles_before_any_assignment():
         replace_modules_atomically(model, {"0.0": right, "1.0": left})
     assert left[0] is left_child and right[0] is right_child
     assert not hasattr(model, "_fedcore_requires_optimizer_rebuild")
+
+
+def test_weighted_workspace_reserves_batch_during_gram_accumulation():
+    data = torch.arange(48 * 8, dtype=torch.float32).view(48, 8)
+    model = nn.Sequential(nn.Linear(8, 8))
+    # Each of the batch and three FP64 Gram matrices fits separately.
+    with pytest.raises(WeightedProfileError, match="Gram accumulation"):
+        transform_weighted(model, data, batch_size=48, rank=1, max_workspace_bytes=1536)
+    bounded = transform_weighted(model, data, batch_size=48, rank=1, max_workspace_bytes=4096)
+    full = transform_weighted(model, data, batch_size=48, rank=1)
+    torch.testing.assert_close(bounded.model(data), full.model(data))
