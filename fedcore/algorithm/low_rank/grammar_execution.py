@@ -172,7 +172,8 @@ def execute_workflow(model, calibration, workflow):
                 reserve = psutil.Process(os.getpid()).memory_info().rss + 64 * 1024**2
                 rows = _pure_observe(afm_work, owned_data, space.source.graph_version,
                     lambda: _collect_rows(afm_work, layer, owned_data, batch_size=options.batch_size,
-                        workspace=options.max_workspace_bytes, peak=options.max_peak_bytes, reserve=reserve))
+                        workspace=options.max_workspace_bytes, peak=options.max_peak_bytes, reserve=reserve,
+                        clone_inputs=False))
                 output_width = layer.out_features
                 needed = (rows.numel()*8*4 + rows.shape[0]*output_width*8*4
                           + 8*output_width*output_width*8 + layer.weight.numel()*8*8)
