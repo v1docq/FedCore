@@ -251,12 +251,21 @@ def check_raw_timing(protocol, sessions):
     settings = protocol["timing"]
     for session in sessions:
         job = session["job"]
+        if (job["warmup"] != settings["warmup"]
+                or job["minimum_warmup_seconds"] != settings["minimum_warmup_seconds"]
+                or job["maximum_warmup_calls"] != settings["maximum_warmup_calls"]):
+            raise ValueError("Timing warmup differs from frozen protocol")
         if (job["repeats"] != settings["individual_repeats"] or
                 job["throughput_blocks"] != settings["throughput_blocks"] or
                 job["throughput_calls"] != settings["calls_per_throughput_block"]):
             raise ValueError("Timing work count differs from frozen protocol")
         if session["status"] not in ("succeeded", "invalid_noise"):
             continue
+        warmup = session["warmup"]
+        if (not job["warmup"] <= warmup["calls"] <= job["maximum_warmup_calls"]
+                or warmup["minimum_seconds"] != job["minimum_warmup_seconds"]
+                or not math.isfinite(warmup["seconds"]) or warmup["seconds"] < job["minimum_warmup_seconds"]):
+            raise ValueError("Observed warmup differs from the declared limits")
         for raw_field, summary_field in (("raw_synchronized_wall_ms", "wall"),
                                          ("raw_full_path_ms", "full_path"),
                                          ("raw_cuda_event_ms", "cuda_event")):

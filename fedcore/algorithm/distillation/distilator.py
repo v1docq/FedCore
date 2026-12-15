@@ -136,6 +136,8 @@ class BaseDistilator(BaseCompressionModel):
         self.finetune(input_data,config)
 
     def fit(self,input_data):
+        self._reset_fit_models()
+        self.history = []
         if isinstance(self.epochs,bool) or not isinstance(self.epochs,int) or self.epochs<1:
             raise ValueError('Distillation epochs must be a positive integer')
         source=getattr(input_data,'model',None)
@@ -145,6 +147,8 @@ class BaseDistilator(BaseCompressionModel):
         self.base_model=deepcopy(source).to(self.device)
         self.student_model=self._init_distil_model(source).to(self.device)
         self._fit_distil_model(input_data)
+        if not self.history:
+            raise ValueError('Distillation training loader is empty')
         self.model_after=self.student_model.eval()
         return self.model_after
 

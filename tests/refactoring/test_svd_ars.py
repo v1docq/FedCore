@@ -10,6 +10,7 @@ import torch
 from torch import nn
 from hypothesis import given, settings, strategies as st
 
+from fedcore.algorithm.low_rank.approximation import NumericalDomainViolation
 from fedcore.algorithm.low_rank.ars_specs import ARS
 from fedcore.algorithm.low_rank.ars_profiles import (
     ARSHypernetwork, ARSMaskedLinear, ars_temperature, estimate_ars_bytes,
@@ -47,6 +48,28 @@ def _train(objective, inputs, labels, *, lr=.01):
             optimizer.step()
             objective.after_step(objective.model, optimizer)
     return optimizer
+
+
+def test_ars_counts_only_complete_optimizer_transitions():
+    model, x = _diagonal(), torch.eye(4, dtype=torch.float64)
+    objective = prepare_ars(model, ("0",), ARS())
+    opt = torch.optim.Adam(p for p in model.parameters() if p.requires_grad)
+    with objective:
+        loss = objective(model, x, x)
+        with pytest.raises(NumericalDomainViolation):
+            objective.after_step(model, None)
+        with pytest.raises(NumericalDomainViolation):
+            objective.before_step(model, opt)
+        loss.backward()
+        with pytest.raises(NumericalDomainViolation):
+            objective.after_step(model, opt)
+        objective.before_step(model, opt)
+        with pytest.raises(NumericalDomainViolation):
+            objective.after_step(model, opt)
+        assert objective.completed_updates == 0
+        opt.step()
+        objective.after_step(model, opt)
+    assert objective.completed_updates == 1
 
 
 def test_ars_spec_import_is_metadata_only():
