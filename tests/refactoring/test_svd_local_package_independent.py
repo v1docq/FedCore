@@ -336,6 +336,21 @@ def test_refused_attempt_never_spawns_or_overwrites_scientific_evidence(tmp_path
     assert scientific_file.read_bytes() == original
 
 
+@pytest.mark.parametrize("entry_point,args", [
+    (packet.run_timing, ()),
+    (packet.run_recovery, ()),
+    (packet.recovery_worker, ("dense", "ce")),
+])
+def test_transform_result_without_successful_producer_receipt_cannot_be_consumed(tmp_path, monkeypatch, entry_point, args):
+    monkeypatch.setattr(packet, "verify_protocol", lambda _output: {})
+    packet.write_atomic_json(tmp_path / "transforms.json", {"worker_result": True})
+    packet.write_atomic_json(tmp_path / "ledger.json", {"attempts": [
+        {"job_id": "transforms", "attempt": 1, "returncode": 0, "violation": "resource limit"},
+    ]})
+    with pytest.raises(packet.ProtocolError, match="No successful resource receipt for transforms"):
+        entry_point(tmp_path, *args)
+
+
 def test_zero_exit_resource_failure_is_charged_and_child_transform_counter_survives(tmp_path, monkeypatch):
     ledger = {"attempts": [], "charged_seconds": 23., "transform_attempts": 0}
     _write_json(tmp_path / "ledger.json", ledger)
