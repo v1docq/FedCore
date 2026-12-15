@@ -560,7 +560,7 @@ def apply_candidate(model, bundle, protocol, candidate):
         from fedcore.algorithm.low_rank.topology import module_paths
         selected = parameters.get("target_paths")
         explicit_ranks = parameters.get("ranks")
-        if explicit_ranks is not None and (not isinstance(explicit_ranks, dict) or selected is None
+        if "ranks" in parameters and (not isinstance(explicit_ranks, dict) or selected is None
                 or set(explicit_ranks) != set(selected)
                 or any(type(value) is not int or value < 1 for value in explicit_ranks.values())):
             raise ProtocolError("ranks must map every explicit target path to a positive integer")

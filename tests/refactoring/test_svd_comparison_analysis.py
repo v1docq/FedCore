@@ -2,7 +2,7 @@
 import pytest
 import json
 
-from scripts.analyze_svd_comparison import analytical_macs, describe, paired_delta, analyze
+from scripts.analyze_svd_comparison import analytical_macs, describe, paired_delta, analyze, validate_timing
 
 
 def test_analytical_macs_counts_spatial_applications_and_untouched_operators():
@@ -56,3 +56,47 @@ def test_worker_failure_rows_remain_inspectable_without_quality_or_baseline_hash
     assert result["paired_summaries"][0]["failed_seeds"] == [41]
     assert result["paired_summaries"][0]["accuracy_delta_pp"]["mean"] is None
     assert result["rows"][1]["reason"] == "resource guard stopped worker"
+
+
+def test_partial_baseline_export_and_duplicate_seed(tmp_path):
+    source = tmp_path / "input"
+    directory = source / "mlp-seed-41"
+    directory.mkdir(parents=True)
+    (source / "protocol.json").write_text(json.dumps({"study": "partial"}), encoding="utf-8")
+    qualities = dict.fromkeys(("train", "calibration", "validation", "test"),
+        {"value": .8, "macro_f1": .7, "cross_entropy": .6,
+         "logit_error": {"relative_mse": .1}, "teacher_to_student_kl": .1})
+    base = {"case_id": "baseline", "method": "baseline", "cohort": "baseline", "status": "failed",
+            "source_baseline_hash": "baseline-model", "quality": qualities, "storage": {"tensor_bytes": 100}}
+    candidate = dict(base, method="svd", case_id="candidate", cohort="matched", level=1, status="succeeded",
+        storage={"tensor_bytes": 50, "artifact_file_bytes": 42}, budget={"whole_model_tensor_byte_budget": 50},
+        isolated_layer_errors={})
+    run = {"architecture": "mlp", "seed": 41, "baseline_hash": "baseline-model", "gate": {"passed": True},
+           "baseline": base, "records": [candidate]}
+    (directory / "run.json").write_text(json.dumps(run), encoding="utf-8")
+    rows = analyze(source, tmp_path / "output")["rows"]
+    assert rows[0]["status"] == "failed"
+    assert rows[1]["tensor_retained_fraction"] == .5
+    assert rows[1]["accuracy_delta_pp"] == 0
+    assert rows[1]["artifact_retained_fraction"] is None
+    duplicate = source / "copy-seed-41"
+    duplicate.mkdir()
+    (duplicate / "run.json").write_text(json.dumps(run), encoding="utf-8")
+    with pytest.raises(ValueError, match="Duplicate run"):
+        analyze(source, tmp_path / "duplicate-output")
+
+
+def test_timing_validates_artifact_and_profile_before_aggregating():
+    plan = {"dtype": "float32", "batch_size": 1, "repeats": 2, "threads": 1, "warmup": 2}
+    artifact = {"sha256": "candidate-script"}
+    record = {"export": {"artifact": artifact}}
+    profile = dict(plan, dtype="torch.float32", runtime="torch.jit", fresh_process=True, concurrency=1)
+    timing = {"status": "succeeded", "artifact": artifact, "profile": profile, "raw_inference_ms": [1., 3.],
+              "metrics": {"latency_p50_ms": 2., "latency_p95_ms": 2.9, "throughput_samples_s": 500.}}
+    assert validate_timing(plan, record, timing) == 2
+    with pytest.raises(ValueError, match="exported candidate"):
+        validate_timing(plan, record, dict(timing, artifact={"sha256": "unrelated"}))
+    with pytest.raises(ValueError, match="profile"):
+        validate_timing(plan, record, dict(timing, profile=dict(profile, warmup=0)))
+    with pytest.raises(ValueError, match="raw observations"):
+        validate_timing(plan, record, dict(timing, metrics=dict(timing["metrics"], latency_p95_ms=3.)))
