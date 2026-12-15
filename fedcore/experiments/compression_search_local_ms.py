@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import runpy
 import subprocess
 import sys
@@ -17,13 +18,13 @@ import traceback
 
 from .compression_search_cpu_observation import RAM_FLOOR, RSS_LIMIT, observe, supported_environment
 from .compression_search_local2 import _telemetry, count_lines, read_json, source_hashes, write_json
-from .compression_search_local3 import MODULE, PLAN, PUBLISHED_INVENTORY, REPO, sha, source_witnesses
+from .compression_search_local3 import MODULE, PLAN, REPO, sha, source_witnesses
 from .compression_search_local3_matrix import session_schedule
 from .compression_search_local3_protocol import RESOURCE_MAX_GAP, metadata_tapes, schedule
 from .compression_search_local3_worker import statistics_schedule
 from .compression_search_local_ms_audit import audit
 
-REVISION = "9d06eef9ead24a0fb5e2882cfb29a7bbdda0a6f0"
+PUBLISHED_INVENTORY_SHA256 = "5e15e0dc4619f8c033ec73bec206b30e0f204cb7924d2a8be2fe054334a74586"
 AUDITOR_SHA256 = "5a6442cc15be711c0bad3e2f5b399e5690156a5a8f102338f8c046ac6e1bfe7a"
 PACKAGE_SECONDS = 5400
 CLEANUP_SECONDS = 4
@@ -72,7 +73,24 @@ def protocol_digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
+def checkout_revision():
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO, text=True, timeout=5).strip()
+
+
+def require_launch_revision(expected):
+    if re.fullmatch(r"[a-f0-9]{40}", expected) is None:
+        raise ValueError("An approved full source commit SHA is required")
+    actual = checkout_revision()
+    dirty = subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=normal"],
+                                    cwd=REPO, text=True, timeout=10)
+    if actual != expected or dirty.strip():
+        raise ValueError(f"Clean source checkout must match the approved revision {expected}")
+    return actual
+
+
 def verify_frozen(protocol):
+    if checkout_revision() != protocol["git_revision"]:
+        raise ValueError("Frozen checkout revision changed")
     if source_hashes() != protocol["source_files"]:
         raise ValueError("Frozen executed source changed")
     for name, digest in protocol["pinned_files"].items():
@@ -85,23 +103,30 @@ def verify_frozen(protocol):
                 raise ValueError(f"Frozen historical source changed: {relative}")
 
 
-def build_protocol(started, source, matrix, observation, approved_plan, auditor):
+def build_protocol(started, source, matrix, observation, approved_plan, auditor, *,
+                   source_revision, published_inventory):
     import psutil
 
+    git_revision = require_launch_revision(source_revision)
+    if sha(published_inventory) != PUBLISHED_INVENTORY_SHA256:
+        raise ValueError("Local-2 inventory differs from the original published Git blob")
+    source_protocol = source.parent / "protocol.json"
+    source_bytes = source_protocol.read_bytes()
+    source_digest = hashlib.sha256(source_bytes).hexdigest()
+    published_digests = {row["path"]: row["sha256"] for row in read_json(published_inventory)}
+    if published_digests.get("protocol.json") != source_digest:
+        raise ValueError("Published local-2 protocol differs from its archived digest")
+    source_env = json.loads(source_bytes)["environment"]
     environment = supported_environment()
     observation_files = check_observation(observation, environment)
-    source_env = read_json(source.parent / "protocol.json")["environment"]
     # Editable installs can expose identical metadata twice in the original
     # checkout. The executed FedCore source has a separate file-by-file seal.
     packages = sorted({(dist.metadata["Name"], dist.version) for dist in importlib.metadata.distributions()})
     if packages != sorted({tuple(row) for row in source_env["packages"]}):
         raise ValueError("Installed dependency inventory differs from the sealed local-2 environment")
-    git_revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO, text=True).strip()
-    if git_revision != REVISION:
-        raise ValueError(f"The approved checkout starts at {REVISION}")
     if approved_plan.name != "План локальных экспериментов FedCore — 2026-12-02.md":
         raise ValueError("Select the approved December 2 local plan")
-    input_files, matrix_files = source_witnesses(source, matrix)
+    input_files, matrix_files = source_witnesses(source, matrix, published_inventory=published_inventory)
     files = source_hashes()
     jobs = ms_schedule()
     get_auditor(auditor)
@@ -111,8 +136,8 @@ def build_protocol(started, source, matrix, observation, approved_plan, auditor)
                 historical_protocol_path=str(PLAN), historical_protocol_sha256=sha(PLAN),
                 observation_receipt=str(observation), independent_auditor=str(auditor),
                 pinned_files={**observation_files, str(approved_plan): sha(approved_plan),
-                    str(PLAN): sha(PLAN), str(PUBLISHED_INVENTORY): sha(PUBLISHED_INVENTORY),
-                    str(auditor): AUDITOR_SHA256},
+                    str(PLAN): sha(PLAN), str(published_inventory): PUBLISHED_INVENTORY_SHA256,
+                    str(auditor): AUDITOR_SHA256, str(source_protocol): source_digest},
                 source_files=files, source_normalization="LF-normalized Python source bytes",
                 source_sha256=protocol_digest(files),
                 source_root=str(source), matrix_source_root=str(matrix),
@@ -184,7 +209,8 @@ def run_job(output, job, protocol, deadline):
     return record
 
 
-def run_package(output, source, matrix, observation, approved_plan, auditor):
+def run_package(output, source, matrix, observation, approved_plan, auditor, *,
+                source_revision, published_inventory):
     started = time.perf_counter()
     deadline = started + PACKAGE_SECONDS
     output.mkdir(exist_ok=False, parents=True)
@@ -199,7 +225,9 @@ def run_package(output, source, matrix, observation, approved_plan, auditor):
         write_json(output / "resource-ledger.json", ledger)
 
     try:
-        protocol = build_protocol(started, source, matrix, observation, approved_plan, auditor)
+        protocol = build_protocol(started, source, matrix, observation, approved_plan, auditor,
+                                  source_revision=source_revision, published_inventory=published_inventory)
+        verify_frozen(protocol)
         write_json(output / "protocol.json", protocol)
         write_json(output / "schedule.json", protocol["schedule"])
         write_json(output / "metadata-tapes.json", protocol["metadata_tapes"])
@@ -255,8 +283,12 @@ def main():
     names = ("output", "source-root", "matrix-source-root", "observation", "approved-plan", "independent-auditor")
     for name in names:
         parser.add_argument(f"--{name}", type=Path, required=True)
+    parser.add_argument("--source-revision", required=True, help="Approved full SHA of the clean executable checkout")
+    parser.add_argument("--published-inventory", type=Path, required=True,
+                        help="Exact published local-2 artifact-manifest.json (see LOCAL_EXECUTION.md)")
     args = parser.parse_args()
-    ledger = run_package(*(getattr(args, name.replace("-", "_")).resolve() for name in names))
+    ledger = run_package(*(getattr(args, name.replace("-", "_")).resolve() for name in names),
+                         source_revision=args.source_revision, published_inventory=args.published_inventory.resolve())
     print(json.dumps({key: ledger[key] for key in ("status", "elapsed_seconds", "mlp_attempts",
                                                   "matrix_attempts", "stop_reason")}), flush=True)
     return 0 if ledger["status"] == "succeeded" else 1

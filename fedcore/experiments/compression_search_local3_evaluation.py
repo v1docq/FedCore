@@ -95,6 +95,8 @@ class Local3Ledger:
             raise PackageFatal("Local3 MLP attempt ledger belongs to a different protocol")
         self.used, self.active = len(rows), None
         self.limit = job.get("mlp_attempt_limit", MLP_ATTEMPT_LIMIT)
+        if type(self.limit) is not int or not self.used <= self.limit <= MLP_ATTEMPT_LIMIT or self.limit < 1:
+            raise PackageFatal("Local3 MLP allowance is outside the frozen absolute limit")
 
     def charge(self, purpose, solution_id):
         check_deadline(self.job)
