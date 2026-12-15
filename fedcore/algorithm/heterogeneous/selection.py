@@ -220,11 +220,15 @@ def selection_archive(result):
     evaluated = [event for event in result.get("trace", ()) if event.get("event") == "evaluated"]
     attempts = [event.get("attempt_id") for event in evaluated]
     required = {"workflow_fingerprint", "quality_accepted", "completed_within_deadline", "fitness", "genotype"}
+    failures = {"StructuralInvalid", "NumericalFailure", "ResourceFailure", "CallbackFailure"}
     successful = [event for event in evaluated if event.get("outcome") == "GrammarFitness"]
     if (evaluated and len(evaluated) == result.get("charged_evaluations")
             and all(type(attempt) is int for attempt in attempts)
             and set(attempts) == set(range(1, len(evaluated) + 1))
-            and all(isinstance(event.get("outcome"), str) and event["outcome"] for event in evaluated)
+            and all(isinstance(event.get("outcome"), str)
+                    and (event["outcome"] == "GrammarFitness"
+                         or event["outcome"] in failures and event.get("fitness") is None)
+                    for event in evaluated)
             and all(required.issubset(event) and isinstance(event["fitness"], (tuple, list))
                     and len(event["fitness"]) == 2 and all(_finite(value) for value in event["fitness"])
                     for event in successful)):
