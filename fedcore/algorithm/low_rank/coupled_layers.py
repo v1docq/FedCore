@@ -13,6 +13,13 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from .structured_layers import FactorizedLinear
+
+
+def _output_linear(projection):
+    # After compact ESPACE export the bias belongs to the outer factor.
+    return projection.left if type(projection) is FactorizedLinear else projection
+
 
 def _positive(*values):
     if any(type(value) is not int or value < 1 for value in values):
@@ -119,9 +126,10 @@ class ReferenceAttention(nn.Module):
         return q, k
 
     def attention(self, x, *, padding_mask=None, attention_mask=None, positions=None, cache=None, use_cache=False):
+        query_weight = _output_linear(self.q_proj).weight
         if (not isinstance(x, torch.Tensor) or x.ndim != 3 or x.shape[-1] != self.d_model
-                or not x.shape[0] or not x.shape[1] or x.dtype != self.q_proj.weight.dtype
-                or x.device != self.q_proj.weight.device or not bool(torch.isfinite(x).all())):
+                or not x.shape[0] or not x.shape[1] or x.dtype != query_weight.dtype
+                or x.device != query_weight.device or not bool(torch.isfinite(x).all())):
             raise ValueError("Reference attention requires finite compatible [batch,tokens,d_model] input")
         b, t, _ = x.shape
         if type(use_cache) is not bool:
@@ -173,7 +181,7 @@ class ReferenceAttention(nn.Module):
                 "head_dim": self.head_dim, "qk_dim": self.qk_dim, "value_dim": self.value_dim,
                 "head_map": self.head_map.tolist(), "group_coordinates": self.group_coordinates.tolist(),
                 "rope": self.rope, "rope_base": self.rope_base, "logits_scale": self.logits_scale,
-                "causal": self.causal, "bias": self.q_proj.bias is not None}
+                "causal": self.causal, "bias": _output_linear(self.q_proj).bias is not None}
 
 
 class ReferenceMLP(nn.Module):
@@ -203,5 +211,5 @@ class ReferenceMLP(nn.Module):
     def representation_config(self):
         return {"layer_type": "ReferenceMLP", "version": 1, "d_model": self.d_model,
                 "intermediate_size": self.intermediate_size, "gated": self.gated,
-                "activation": self.activation, "bias": self.up_proj.bias is not None,
+                "activation": self.activation, "bias": _output_linear(self.up_proj).bias is not None,
                 "channel_indices": list(self.channel_indices)}

@@ -368,11 +368,15 @@ def ledoit_wolf_metric(rows, passport, *, mask=None):
     c = _finite(centered.covariance, "empirical centered covariance")
     n, dimension = x.shape
     target = float(c.diagonal().mean())
-    squared_covariance = float(c.square().sum())
-    fourth_sum = float(z.square().sum(1).square().sum())
+    # Both terms of the ratio have degree four in the input scale.
+    # Work in normalized units before forming either square.
+    scale = float(z.abs().max()) or 1.
+    scaled_covariance = c / scale / scale
+    squared_covariance = float(scaled_covariance.square().sum())
+    fourth_sum = float((z / scale).square().sum(1).square().sum())
     beta = max(0., (fourth_sum / n - squared_covariance) / n)
-    deviation = c.clone()
-    deviation.diagonal().sub_(target)
+    deviation = scaled_covariance.clone()
+    deviation.diagonal().sub_(scaled_covariance.diagonal().mean())
     delta = float(deviation.square().sum())
     if not all(math.isfinite(v) for v in (target, beta, delta, fourth_sum, squared_covariance)):
         raise NumericalDomainViolation("Ledoit-Wolf fourth moments exceed the finite float64 domain")
