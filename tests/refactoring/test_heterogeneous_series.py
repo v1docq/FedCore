@@ -107,7 +107,7 @@ class Effects:
                 workflow_fingerprint=workflow.fingerprint, quality=outcome.quality,
                 cost=outcome.cost, quality_accepted=True, genotype=genotype_payload(genotype)))
         return dict(status="succeeded", charged_evaluations=64, stop_reason="evaluation_budget",
-                    finite_archive=[min(rows, key=lambda r: (r["quality"], r["canonical_attempt_key"]))])
+                    report_archive=[min(rows, key=lambda r: (r["quality"], r["canonical_attempt_key"]))])
 
     def report(self, data, artifact, *, config, deadline, seal_path):
         seal = json.loads(Path(seal_path).read_text(encoding="utf-8"))
@@ -195,7 +195,7 @@ def test_missing_executable_finalist_is_not_rebuilt_or_replaced_from_archive(tmp
             result = original(space, config, evaluate, **options)
         finally:
             fake.search_override = override
-        result["finite_archive"][0]["workflow_fingerprint"] = "missing-executable"
+        result["report_archive"][0]["workflow_fingerprint"] = "missing-executable"
         return result
     fake.search_override = wrong_identity
     receipt = run_series(Data(), tmp_path / "panel", config=config(), started_at=100., effects=fake.effects(), clock=lambda: 100.)
@@ -269,7 +269,7 @@ def test_failed_post_aa_rejects_the_whole_window_and_never_retries(tmp_path):
                 options["trace_callback"](dict(event="evaluated", outcome="StructuralInvalid", attempt_id=index + 1))
             else:
                 outcome = evaluate(workflow)
-        return dict(status="succeeded", charged_evaluations=64, finite_archive=[dict(
+        return dict(status="succeeded", charged_evaluations=64, report_archive=[dict(
             canonical_attempt_key="canonical-" + workflow.fingerprint, workflow_fingerprint=workflow.fingerprint,
             quality=outcome.quality, cost=outcome.cost, quality_accepted=True, genotype=genotype_payload(workflow.genotype))])
     def boundary(artifact, **options):
@@ -321,7 +321,7 @@ def test_last_post_boundary_cannot_modify_artifact_and_still_complete(tmp_path):
             options["trace_callback"](dict(event="evaluation_started", attempt_id=index + 1))
             if not index:
                 outcome = evaluate(workflow)
-        return dict(status="succeeded", charged_evaluations=64, finite_archive=[dict(
+        return dict(status="succeeded", charged_evaluations=64, report_archive=[dict(
             canonical_attempt_key="canonical-" + workflow.fingerprint, workflow_fingerprint=workflow.fingerprint,
             quality=outcome.quality, cost=outcome.cost, quality_accepted=True, genotype=genotype_payload(workflow.genotype))])
     def mutate_last(artifact, **options):

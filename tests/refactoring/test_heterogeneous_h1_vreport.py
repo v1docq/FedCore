@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from fedcore.algorithm.heterogeneous.backend import LEGACY_SCHEMA
-from fedcore.algorithm.heterogeneous.contracts import DeploymentFiles
+from fedcore.algorithm.heterogeneous.contracts import DeploymentFiles, fingerprint
 from fedcore.algorithm.heterogeneous.selection import CandidateMeasurement, ObjectiveProfile
 from fedcore.experiments import heterogeneous_h1_vreport as report
 from fedcore.experiments.heterogeneous_local import publish, sha
@@ -13,7 +13,7 @@ from fedcore.experiments.heterogeneous_local import publish, sha
 
 def test_matched_prefix_uses_paid_order_and_requires_every_terminal_record(tmp_path):
     journal = tmp_path / "search.jsonl"
-    rows = [dict(attempt_id=k, canonical_attempt_key=str(k), genotype={"sample": k})
+    rows = [dict(attempt_id=k, canonical_attempt_key=fingerprint({"sample": k}), genotype={"sample": k})
             for k in range(1, report.COUNT + 2)]
 
     def write(events):
@@ -27,6 +27,10 @@ def test_matched_prefix_uses_paid_order_and_requires_every_terminal_record(tmp_p
     with pytest.raises(ValueError, match="incomplete or inconsistent"):
         report._matched_prefix(journal)
     write(starts + [dict(results[0], genotype={"sample": -1}), *results[1:]])
+    with pytest.raises(ValueError, match="incomplete or inconsistent"):
+        report._matched_prefix(journal)
+    starts[8]["genotype"] = results[8]["genotype"] = {"sample": -1}
+    write(starts + results)
     with pytest.raises(ValueError, match="incomplete or inconsistent"):
         report._matched_prefix(journal)
 

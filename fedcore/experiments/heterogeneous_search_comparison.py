@@ -2,6 +2,7 @@
 from collections import Counter
 from dataclasses import dataclass, replace
 from enum import Enum
+from hashlib import sha256
 from itertools import product
 import json
 import math
@@ -20,6 +21,7 @@ from fedcore.algorithm.low_rank.grammar_execution import CallbackFailure, Resour
 from fedcore.algorithm.low_rank.grammar_search import GrammarFitness, GrammarSearchConfig
 from fedcore.algorithm.low_rank.plans import ValidationFailure
 from fedcore.algorithm.low_rank.search_selection import SearchObjective, SearchObjectives, SurvivorSelection
+from fedcore.algorithm.pruning.sparse.cv_channels import BLOCK_OUTPUTS, BLOCK_PATHS
 from fedcore.metrics.pareto import nondominated_indices
 from .heterogeneous_local import append, bounded_request, publish, require_time, sha
 
@@ -211,6 +213,40 @@ def run_local_exact_table(cv, output, pilot_path, deadline):
     return result
 
 
+def _verify_deployed_recipe(path, manifest_sha, workflow, genotype):
+    """Match the recorded recipe against the sealed, exported representation."""
+    raw = Path(path).read_bytes()
+    if sha256(raw).hexdigest() != manifest_sha:
+        raise ValueError("The deployment manifest changed before recipe verification")
+    manifest = json.loads(raw)
+    genes = genotype["genes"]
+    if any(len(gene["aliases"]) != 1 for gene in genes):
+        raise ValueError("The deployed recipe must name individual regions")
+    recipes = {gene["aliases"][0]: gene["recipe"] for gene in genes}
+    if len(genes) != len(recipes) or set(recipes) != set(BLOCK_PATHS):
+        raise ValueError("The deployed recipe must cover the fixed CV regions exactly")
+    expected_widths, expected_ranks, expected_quantized = [], [], set()
+    for region, width in zip(BLOCK_PATHS, BLOCK_OUTPUTS):
+        recipe = recipes[region]
+        keep, rank, ptq = (recipe[key] for key in ("keep_channels", "rank", "ptq"))
+        if (type(ptq) is not bool or keep is not None and (type(keep) is not int or not 1 <= keep <= width)
+                or rank is not None and (type(rank) is not int or not 1 <= rank <= width)):
+            raise ValueError("Invalid deployment recipe dimensions")
+        expected_widths.append(width if keep is None else keep)
+        expected_ranks.append(rank)
+        if ptq:
+            expected_quantized.add(region + ".conv1")
+            suffixes = (".conv2.0", ".conv2.1") if rank is not None else (".conv2",)
+            expected_quantized.update(region + suffix for suffix in suffixes)
+    representation = manifest["representation"]
+    quantized = manifest["selected_conv_paths"]
+    if (manifest["workflow_fingerprint"] != workflow or representation["version"] != 1
+            or representation["block_widths"] != expected_widths or representation["conv2_ranks"] != expected_ranks
+            or len(quantized) != len(expected_quantized) or set(quantized) != expected_quantized
+            or set(manifest["selected_conv_nodes"]) != expected_quantized):
+        raise ValueError("The deployed representation differs from the recorded recipe")
+
+
 def validate_exact_table(path, pilot_path):
     """Recheck the sealed cells, package receipts and independently derived front."""
     from .heterogeneous_local import _check_artifact, quality_ok
@@ -270,6 +306,7 @@ def validate_exact_table(path, pilot_path):
 
         artifact = artifacts[workflow]
         manifest = _check_artifact(artifact, pilot_root=artifact_dir)
+        _verify_deployed_recipe(manifest, artifact["manifest_sha"], workflow, tagged)
         attempt = manifest.parent.parent / "receipt.json"
         if sha(attempt) != artifact["receipt_sha256"]:
             raise ValueError("A nine-cell deployment receipt changed")

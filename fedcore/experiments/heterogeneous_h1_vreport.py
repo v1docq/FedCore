@@ -11,7 +11,9 @@ from fedcore.algorithm.heterogeneous.selection import (
 )
 from .heterogeneous_local import MODEL_SHA, RECOVERY_UPDATES, publish, quality_ok, require_time, sha
 from .heterogeneous_qonly_diagnostic import DATA_SHA256, ROLES_SHA256
-from .heterogeneous_search_comparison import H1_INITIAL_RECIPES, POPULATION, SEEDS, STORAGE_PERCENTS, storage_caps
+from .heterogeneous_search_comparison import (
+    H1_INITIAL_RECIPES, POPULATION, SEEDS, STORAGE_PERCENTS, _verify_deployed_recipe, storage_caps,
+)
 from .search import hypervolume_2d
 
 
@@ -34,6 +36,7 @@ def _matched_prefix(journal, count=COUNT):
     keys = ("attempt_id", "canonical_attempt_key", "genotype")
     if (any([row["attempt_id"] for row in rows] != list(range(1, count + 1)) for rows in (starts, finishes))
             or len({row["canonical_attempt_key"] for row in starts}) != count
+            or any(fingerprint(row["genotype"]) != row["canonical_attempt_key"] for row in starts)
             or any(any(a[key] != b[key] for key in keys) for a, b in zip(starts, finishes))):
         raise ValueError(f"H1 archive has an incomplete or inconsistent paid prefix: {journal}")
     return finishes
@@ -61,6 +64,7 @@ def _measurements(folder, rows, profile, control, deadline):
         receipt = _read(path)
         quality = receipt["quality"]
         files = _package(receipt, directory)
+        _verify_deployed_recipe(files.manifest_path, files.manifest_sha256, workflow, row["genotype"])
         if (row["outcome"] != "GrammarFitness" or row["completed_within_deadline"] is not True
                 or receipt["status"] != "succeeded" or receipt["workflow_fingerprint"] != workflow
                 or receipt["sgd_attempted"] != RECOVERY_UPDATES or receipt["sgd_completed"] != RECOVERY_UPDATES
