@@ -328,3 +328,25 @@ def test_recovery_missing_callback_noncalibration_and_insufficient_workspace_ref
         assert not calls
     finally:
         handle.remove()
+
+
+def test_pela_feature_validation_preserves_calibration():
+    source = nn.Sequential(nn.LeakyReLU(.5, inplace=True), *model())
+    data = -rows().abs()
+    original = data.clone()
+    spec = PELA(block_map=(("2", "2"),), updates=1)
+    transform_projection(source, data, spec, target_paths=("1",), recovery_executor=train_executor)
+    torch.testing.assert_close(data, original, rtol=0, atol=0)
+
+
+def test_espace_backward_preserves_inputs_before_first_target():
+    source = nn.Sequential(nn.LeakyReLU(.5, inplace=True), *model())
+    data = -rows().abs()
+    original = data.clone()
+    examples = [(data, data.new_zeros(len(data), 4))]
+    spec = ESPACE("nl_first_order_bound")
+    observed = collect_espace_backward(source, ("1",), examples, stamp(), spec)
+    torch.testing.assert_close(data, original, rtol=0, atol=0)
+    source[0].inplace = False
+    expected = collect_espace_backward(source, ("1",), examples, stamp(), spec)
+    torch.testing.assert_close(observed["1"].matrix, expected["1"].matrix)

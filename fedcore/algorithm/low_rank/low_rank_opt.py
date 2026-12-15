@@ -341,8 +341,8 @@ class LowRankModel(BaseCompressionModel):
             trainer._fedcore_requires_optimizer_rebuild = True
         return result
 
-    def load_model(self, model, state_dict_path: str) -> None:
-        """Load a decomposed (SVD-based) checkpoint into a model.
+    def load_model(self, model, state_dict_path: str) -> nn.Module:
+        """Load a decomposed checkpoint and return the restored model, including a replaced root.
 
         The method uses :func:`load_svd_state_dict` to restore a state dict
         that already contains low-rank–decomposed parameters, and then moves
@@ -371,6 +371,7 @@ class LowRankModel(BaseCompressionModel):
             # A pre-existing optimizer owns the old Parameters. The trainer must
             # rebuild it before continuing training with this restored graph.
             trainer._fedcore_requires_optimizer_rebuild = True
+        return restored
 
     # def predict_for_fit(self, input_data, output_mode: str = 'fedcore'):
     #     """Return model after training."""
