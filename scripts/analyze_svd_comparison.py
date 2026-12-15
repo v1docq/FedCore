@@ -120,10 +120,15 @@ def analyze(input_dir, output_dir):
             resources.append({"architecture": run["architecture"], "seed": run["seed"],
                               "resource_observations": _read(resource_file)})
         baseline = run["baseline"]
+        seen_cases = set()
         for record in (baseline, *run["records"]):
-            key = f"{run['architecture']}-s{run['seed']}-{record['case_id']}"
-            row = {"row_id": key, "architecture": run["architecture"], "seed": run["seed"],
-                   "case_id": record["case_id"], "method": record["method"],
+            case_id = record["case_id"]
+            if case_id in seen_cases:
+                raise ValueError(f"Duplicate case {case_id!r} in {directory.name}")
+            seen_cases.add(case_id)
+            row = {"row_id": f"{run['architecture']}-s{run['seed']}-{case_id}",
+                   "architecture": run["architecture"], "seed": run["seed"],
+                   "case_id": case_id, "method": record["method"],
                    "cohort": record["cohort"], "level": record.get("level"),
                    "ranks": record.get("ranks", {}), "status": record["status"],
                    "reason": record.get("reason"), "baseline_hash": run["baseline_hash"],
