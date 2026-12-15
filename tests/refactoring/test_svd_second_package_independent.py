@@ -565,7 +565,8 @@ def test_trusted_archive_cannot_escape_its_owning_directory(tmp_path):
         packet.checked_file(record, root=tmp_path / "trusted")
 
 
-def test_resource_violation_cannot_succeed_on_zero_exit_and_post_observer_follows_reap(tmp_path, monkeypatch):
+@pytest.mark.parametrize("fail_publication", [False, True])
+def test_resource_violation_cannot_succeed_on_zero_exit_and_post_observer_follows_reap(tmp_path, monkeypatch, fail_publication):
     protocol, sessions = _comparison_fixture(tmp_path)
     protocol["admission"]["total_extra_wait_budget_seconds"] = 600.
     job = sessions[0]["job"]
@@ -632,8 +633,20 @@ def test_resource_violation_cannot_succeed_on_zero_exit_and_post_observer_follow
     monkeypatch.setattr(packet.subprocess, "Popen", spawn)
     monkeypatch.setattr(packet, "_terminate_owned", terminate)
     monkeypatch.setattr(packet.time, "sleep", drain)
-    result = packet.monitored_session(tmp_path, protocol, job, ledger)
-    assert result["status"] == "technical_failure"
+    if fail_publication:
+        save = packet.write_atomic_json
+
+        def write(path, value):
+            if path.name == "result.json":
+                raise OSError("simulated publication failure")
+            save(path, value)
+
+        monkeypatch.setattr(packet, "write_atomic_json", write)
+        with pytest.raises(OSError, match="publication failure"):
+            packet.monitored_session(tmp_path, protocol, job, ledger)
+    else:
+        result = packet.monitored_session(tmp_path, protocol, job, ledger)
+        assert result["status"] == "technical_failure"
     assert events == ["admitted", "spawned", "terminated", "reaped", "drained", "post_observed"]
     saved = packet.read_json(tmp_path / "ledger.json")
     resources = packet.read_json(tmp_path / "attempt/resources.json")
