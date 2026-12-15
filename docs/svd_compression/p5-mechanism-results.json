@@ -29,6 +29,8 @@
       "change": "remove_blank_line_at_EOF"
     }
   ],
+  "source_revision": "f70c158be8d514c1bd882c8c47cd6e7879ec07a7",
+  "historical_metric_note": "For both LightFormer cases validation_next_token_ce measures shifted reconstruction with full reversed targets visible to the encoder. It is not a causal next-token estimate.",
   "source_sha256": {
     "examples/low_rank_ann/p5_profiles.py": "a4c7b7f839fc01df23273180448b830124cff0a83350ff4e11c57e5a5639c4b3",
     "fedcore/algorithm/low_rank/architecture_profiles.py": "3e6dbee0d452541634ff89c0aca4ec4c64c77107c1627a6a517dcc87fe48c6aa",

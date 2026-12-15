@@ -62,12 +62,15 @@ class Reassembler(Accessor):
     def _apply_additional_mapping(cls, model: nn.Module, additional_mapping: dict):
         """Applies additional mappings for module replacement."""
         if not additional_mapping:
-            return
+            return model
 
         for name, module in model.named_modules():
             module_type = type(module)
             if module_type in additional_mapping:
-                cls.set_module(model, name, additional_mapping[module_type]())
+                replacement = cls.set_module(model, name, additional_mapping[module_type]())
+                if not name:
+                    return replacement
+        return model
 
     @classmethod
     def _traverse_modules(cls, model: nn.Module, pre_hook=None, post_hook=None):
@@ -89,12 +92,15 @@ class Reassembler(Accessor):
 
             # Main conversion logic - use base Reassembler convert method
             new_module = cls.convert(module)
-            if new_module:
-                cls.set_module(model, name, new_module.to(device))
+            if new_module is not None:
+                replacement = cls.set_module(model, name, new_module.to(device))
 
             # Post-processing hook
             if post_hook:
                 post_hook(name, module, new_module)
+            if new_module is not None and not name:
+                return replacement
+        return model
 
     @classmethod
     def _validate_device_consistency(cls, model: nn.Module):
@@ -106,8 +112,8 @@ class Reassembler(Accessor):
     @classmethod
     def reassemble(cls, model: nn.Module, additional_mapping: dict = None, **kwargs):
         """Main method for model reassembly."""
-        cls._apply_additional_mapping(model, additional_mapping)
-        cls._traverse_modules(model)
+        model = cls._apply_additional_mapping(model, additional_mapping)
+        model = cls._traverse_modules(model)
         cls._validate_device_consistency(model)
         return model
 
