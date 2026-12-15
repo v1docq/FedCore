@@ -312,3 +312,18 @@ def test_standalone_checkpoint_constructor_caps_refuse_before_tensor_allocation(
     monkeypatch.setattr(torch, "empty", forbidden)
     with pytest.raises(ValueError, match="before allocation"):
         LightFormerTransformer.from_config(config)
+
+
+def test_position_workspace_is_budgeted_before_regeneration(monkeypatch):
+    from fedcore.algorithm.low_rank import lightformer_layers
+
+    source = LightFormerTransformer(11, 13, 8, 2, 12, (0, 1), (0, 1, 2),
+                                    max_positions=4096, dtype=torch.float32)
+    plan = plan_lightformer(source, _spec())
+    source_bytes = sum(v.numel() * v.element_size() for v in source.state_dict().values())
+    minimum = source_bytes + plan.target_tensor_bytes + 8 * source.positions.numel()
+    monkeypatch.setattr(lightformer_layers, "_positions",
+                        lambda *args, **kwargs: pytest.fail("regenerated positions before admission"))
+    with pytest.raises(MethodSpecError, match="max_peak_bytes"):
+        plan_lightformer(source, _spec(max_peak_bytes=minimum - 1))
+    assert plan.estimated_peak_bytes >= minimum
