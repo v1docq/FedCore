@@ -248,7 +248,7 @@ def _evaluate_job(job):
     trace_path = Path(job["directory"]) / "search-trace.jsonl"
     if kind == "finalize":
         return _finalize(bounded, source, space, evaluator)
-    search, reason = None, "catalog_exhausted"
+    search, reason, partial = None, "catalog_exhausted", False
     try:
         if kind == "admission":
             for genotype in ADMISSION_GENOTYPES:
@@ -300,13 +300,14 @@ def _evaluate_job(job):
             raise PackageFatal(f"Unknown Digits evaluation job: {kind}")
     except DigitsDeadline:
         reason = "time_budget"
+        partial = kind in ("admission", "oracle")
     if search is not None:
         search = {key: value for key, value in search.items() if key not in ("best_genotypes", "finite_archive", "trace")}
         search["stop_reason"] = reason
     return {"model_seed": source.seed, "split_seed": source.seed, "search_seed": job.get("search_seed"),
         "budget": job.get("budget"), "mode": job.get("mode"), "deadline": deadline,
         "search": search, "stop_reason": reason, "evaluations": evaluator.rows,
-        "partial": kind in ("admission", "oracle") and reason == "time_budget",
+        "partial": partial,
         "complete_catalog": kind == "oracle" and len(evaluator.rows) == 440,
         "source_manifest_sha256": _sha(_source_dir(job) / "manifest.json"),
         "evaluation_context_sha256": evaluator.context_sha256}
