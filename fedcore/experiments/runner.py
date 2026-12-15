@@ -189,6 +189,7 @@ def train_model(model, split, task, *, epochs, batch_size, learning_rate, device
     if teacher is not None:
         if teacher is model or not isinstance(feature_path, str):
             raise ProtocolError('GFM teacher must be independent with an explicit late feature point')
+        teacher_checkpoint = model_state_hash(teacher)
         teacher = copy.deepcopy(teacher).to(device).eval().requires_grad_(False)
     history = []
     model.train()
@@ -229,7 +230,7 @@ def train_model(model, split, task, *, epochs, batch_size, learning_rate, device
             "trainable_parameters": sum(parameter.numel() for parameter in trainable),
             "model_tensor_bytes": tensor_state_bytes(model)}
     if teacher is not None:
-        evidence.update(objective='GFM_late_feature_mse',teacher_checkpoint=model_state_hash(teacher),
+        evidence.update(objective='GFM_late_feature_mse',teacher_checkpoint=teacher_checkpoint,
                         teacher_feature_map={'teacher':feature_path,'student':feature_path})
     return evidence
 
