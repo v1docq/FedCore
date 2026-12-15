@@ -177,8 +177,26 @@ def _validate_p3_state(model, state):
             if any(value.dtype != basis.dtype or not bool(torch.isfinite(value).all())
                    for value in (mean,correction)):
                 raise CheckpointError('CTR affine state requires finite values and the declared dtype')
-            expected_correction = mean-basis@(basis.T@mean)
-            if not torch.allclose(correction,expected_correction,rtol=tolerance,atol=tolerance):
+            # The solver computes the correction in float64 before storing
+            # mean, basis and correction independently at table precision.
+            u, mu = basis.double(), mean.double()
+            scale = mu.abs().amax()
+            if scale == 0:
+                scale = 1.
+            mu = mu / scale
+            if u.shape[0] == u.shape[1]:
+                # A complete orthogonal basis has zero residual. Only the
+                # double-precision eigensolve and dot products round here.
+                expected_correction = torch.zeros_like(mu)
+                bound = 16 * len(mu) * torch.finfo(torch.double).eps
+            else:
+                expected_correction = mu - u @ (u.T @ mu)
+                # Account for rounding each stored operand (basis twice)
+                # and both dot products, even under cancellation.
+                magnitude = mu.abs() + u.abs() @ (u.abs().T @ mu.abs())
+                bound = (4 * torch.finfo(basis.dtype).eps
+                         + 2 * len(mu) * torch.finfo(torch.double).eps) * magnitude
+            if not bool(((correction.double() / scale - expected_correction).abs() <= bound).all()):
                 raise CheckpointError('CTR affine correction conflicts with its basis and mean')
 
 
@@ -351,6 +369,9 @@ def _build_model(description, seen, path):
                 field_tables, linear = p3_child('fields'), p3_child('linear')
                 if type(field_tables) is not nn.ModuleDict or type(linear) is not CTRLinearSum:
                     raise ValueError('Invalid CTR graph children')
+                for table in field_tables.values():
+                    if type(table) is nn.Embedding:
+                        table.to(dtype=dtype)
                 model = CTRFieldGraph(field_tables, linear, config['interaction_pairs'])
             else:
                 factory = {'FixedProjectorLinear':FixedProjectorLinear,
@@ -387,6 +408,7 @@ def _build_model(description, seen, path):
         return model
     if kind in ('ReferenceAttention', 'ReferenceMLP'):
         from fedcore.algorithm.low_rank.coupled_layers import ReferenceAttention, ReferenceMLP
+        from fedcore.algorithm.low_rank.structured_layers import FactorizedLinear
         config, children = description.get('config'), description.get('children')
         if (not isinstance(config, dict) or config.get('layer_type') != kind
                 or type(config.get('version')) is not int or config['version'] != 1
@@ -409,8 +431,17 @@ def _build_model(description, seen, path):
                 raise ValueError('Reference module children must match the explicit graph')
             for name, expected in expected_children.items():
                 restored = _build_model(children[name], seen, f'{path}.{name}' if path else name)
-                if (type(restored) is not nn.Linear or restored.weight.shape != expected.weight.shape
-                        or (restored.bias is None) != (expected.bias is None)):
+                if type(restored) is FactorizedLinear:
+                    if (type(restored.left) is not nn.Linear or type(restored.right) is not nn.Linear
+                            or restored.in_features != expected.in_features
+                            or restored.out_features != expected.out_features
+                            or restored.left.weight.shape != (expected.out_features, restored.rank)
+                            or restored.right.weight.shape != (restored.rank, expected.in_features)
+                            or restored.right.bias is not None
+                            or (restored.left.bias is None) != (expected.bias is None)):
+                        raise ValueError('Invalid reference graph projection factors')
+                elif (type(restored) is not nn.Linear or restored.weight.shape != expected.weight.shape
+                      or (restored.bias is None) != (expected.bias is None)):
                     raise ValueError('Reference graph projection dimensions do not match')
                 model._modules[name] = restored.to(dtype=getattr(torch, description['dtype'][6:]))
         except (TypeError, ValueError, KeyError) as error:
@@ -617,11 +648,11 @@ class CheckpointManager:
             model_factory() if model_factory is not None else build_model(payload.get('architecture')))
         if not isinstance(candidate, nn.Module):
             raise CheckpointError('The architecture factory must return torch.nn.Module')
-        from fedcore.algorithm.low_rank.topology import module_paths, parameter_paths, TopologyError
+        from fedcore.algorithm.low_rank.topology import inspect_topology, module_paths, parameter_paths, TopologyError
         from fedcore.algorithm.low_rank.svd_tools import retie_parameters, validate_svd_parameter_types, validate_tied_state
         from fedcore.models.network_impl.decomposed_layers import IDecomposed
-        graph = payload.get('topology')
-        if graph is not None:
+        graph = payload.get('topology') if 'format' in payload else None
+        if 'format' in payload and 'topology' in payload:
             if not isinstance(graph, Mapping) or type(graph.get('version')) is not int or graph['version'] != 1:
                 raise CheckpointError('Unknown checkpoint topology version')
             paths = module_paths(candidate)
@@ -645,10 +676,29 @@ class CheckpointManager:
                     paths[owner]._modules[name] = source
                 paths = module_paths(candidate)
             params = parameter_paths(candidate)
-            for group in graph['parameter_aliases']:
-                if any(params[path].shape != params[group[0]].shape for path in group):
-                    raise CheckpointError('Incompatible checkpoint parameter aliases')
-            retie_parameters(candidate, graph['parameter_aliases'])
+            trainable = payload.get('requires_grad', {})
+            aliases = graph['parameter_aliases']
+            for group in aliases:
+                if any(path not in params or params[path].shape != params[group[0]].shape for path in group):
+                    raise CheckpointError('Incompatible checkpoint parameter_aliases')
+                first = state.get(group[0])
+                if not isinstance(first, torch.Tensor) or any(
+                        not isinstance(state.get(path), torch.Tensor) or state[path].dtype != first.dtype
+                        or not torch.equal(state[path], first) for path in group[1:]):
+                    raise CheckpointError(f'Conflicting checkpoint values for tied Parameters: {group}')
+                if len({trainable[path] for path in group if path in trainable}) > 1:
+                    raise CheckpointError('Conflicting requires_grad for tied Parameters')
+            topology = inspect_topology(candidate)
+            if set(map(frozenset, topology.module_aliases)) != set(map(frozenset, graph['module_aliases'])):
+                raise CheckpointError('Checkpoint module aliases do not match the architecture')
+            if topology.storage_aliases:
+                raise CheckpointError('Checkpoint restoration does not support shared storage views')
+        else:
+            try:
+                aliases = validate_tied_state(candidate, state).parameter_aliases
+            except TopologyError as error:
+                raise CheckpointError(str(error)) from error
+        if graph is not None:
             groups = graph.get('buffer_aliases', _buffer_aliases(candidate))
             buffers = _buffer_paths(candidate)
             if (not isinstance(groups,(tuple,list)) or any(
@@ -665,10 +715,6 @@ class CheckpointManager:
                     raise CheckpointError('Incompatible checkpoint buffer aliases')
             _retie_buffers(candidate,groups)
         buffer_ties = _validate_tied_buffers(candidate,state)
-        try:
-            topology = validate_tied_state(candidate, state)
-        except TopologyError as error:
-            raise CheckpointError(str(error)) from error
         expected = candidate.state_dict()
         if not _same_state_shape(state, expected):
             raise CheckpointError('Checkpoint keys or tensor shapes do not match the architecture')
@@ -685,12 +731,16 @@ class CheckpointManager:
             raise CheckpointError(f'Checkpoint weights are incompatible: {error}') from error
         candidate.to(device or 'cpu')
         # assign=True and device conversion may each replace Parameter objects.
-        retie_parameters(candidate, topology.parameter_aliases)
+        retie_parameters(candidate, aliases)
+        if graph is not None:
+            actual = inspect_topology(candidate).parameter_aliases
+            if set(map(frozenset, actual)) != set(map(frozenset, aliases)):
+                raise CheckpointError('Checkpoint parameter_aliases do not match the architecture')
         _retie_buffers(candidate,buffer_ties)
         training = payload.get('training', {})
-        for name, child in candidate.named_modules():
+        for name, child in candidate.named_modules(remove_duplicate=False):
             child.training = training.get(name, child.training)
-        for name, param in candidate.named_parameters():
+        for name, param in candidate.named_parameters(remove_duplicate=False):
             param.requires_grad_(payload.get('requires_grad', {}).get(name, param.requires_grad))
         if 'method_evidence' in payload:
             import json
@@ -698,6 +748,11 @@ class CheckpointManager:
                 candidate._fedcore_method_evidence = json.loads(json.dumps(payload['method_evidence'], allow_nan=False))
             except (TypeError, ValueError) as error:
                 raise CheckpointError('Invalid finite method evidence') from error
+        for layer in candidate.modules():
+            if isinstance(layer, IDecomposed):
+                layer._weight_requires_grad = any(
+                    parameter.requires_grad for parameter in (layer.weight, layer.U, layer.S, layer.Vh)
+                    if parameter is not None)
         return candidate
 
     def load_from_file(self, checkpoint_path, device=None, *, model=None, model_factory=None):

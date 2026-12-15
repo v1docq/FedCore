@@ -29,6 +29,9 @@ def _cpu_matrix(value, name):
 
 
 def _normalized(rows, zero_policy):
+    # Bound the largest component before squaring, even for subnormal rows.
+    scale = rows.abs().amax(dim=1, keepdim=True)
+    rows = rows / scale.masked_fill(scale == 0, 1)
     norms = torch.linalg.vector_norm(rows, dim=1)
     zero = norms == 0
     if zero_policy == "error" and bool(zero.any()):
