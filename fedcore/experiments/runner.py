@@ -201,6 +201,7 @@ def train_model(model, split, task, *, epochs, batch_size, learning_rate, device
     if teacher is not None:
         if teacher is model or not isinstance(feature_path, str):
             raise ProtocolError('GFM teacher must be independent with an explicit late feature point')
+        teacher_checkpoint = model_state_hash(teacher)
         teacher = copy.deepcopy(teacher).to(device).eval().requires_grad_(False)
     history = []
     model.train()
@@ -257,7 +258,7 @@ def train_model(model, split, task, *, epochs, batch_size, learning_rate, device
             "optimizer_state_bytes": sum(optimizer_storages.values()),
             "gradient_tensor_bytes": sum(p.grad.numel()*p.grad.element_size() for p in trainable if p.grad is not None)}
     if teacher is not None:
-        evidence.update(objective='GFM_late_feature_mse',teacher_checkpoint=model_state_hash(teacher),
+        evidence.update(objective='GFM_late_feature_mse',teacher_checkpoint=teacher_checkpoint,
                         teacher_feature_map={'teacher':feature_path,'student':feature_path})
     if batch_objective is not None:
         evidence['recovery_objective'] = json_value(batch_objective.evidence)
