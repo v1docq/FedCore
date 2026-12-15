@@ -126,8 +126,8 @@ class PELARecoveryObjective:
         self.student_features.clear()
         self.teacher_features.clear()
         with torch.no_grad():
-            self.teacher(inputs)
-        prediction = self.student(inputs)
+            self.teacher(inputs.clone())
+        prediction = self.student(inputs.clone())
         losses = []
         for student_path,teacher_path in self.spec.block_map:
             if student_path not in self.student_features or teacher_path not in self.teacher_features:

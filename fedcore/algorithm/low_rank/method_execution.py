@@ -129,12 +129,16 @@ def plan_method(model, spec, *, rank=None, rank_ratio=None, parameter_fraction=N
         if (not isinstance(ranks, dict) or set(ranks) != set(selected)
                 or any(value is not None for value in (rank, rank_ratio, parameter_fraction))):
             raise MethodProfileError("ranks must map every selected path, without another rank policy")
+        by_layer = {}
+        for path, requested in ranks.items():
+            _positive(requested, "rank")
+            if by_layer.setdefault(id(paths[path]), requested) != requested:
+                raise MethodProfileError("Conflicting ranks for a shared Linear layer")
         base = plan_weighted(model, rank_ratio=1.0, target_paths=selected,
                              max_peak_bytes=max_peak_bytes)
         steps = []
         for step in base.steps:
             chosen = ranks[step.operator.path]
-            _positive(chosen, "rank")
             if chosen > min(step.operator.shape):
                 raise MethodProfileError("A selected rank exceeds its Linear dimensions")
             from .plans import FixedRank
@@ -339,7 +343,7 @@ def _sequential_order(model, paths, calibration, batch_size):
         handles.append(all_paths[path].register_forward_pre_hook(record))
     try:
         with torch.no_grad():
-            model(calibration[:batch_size])
+            model(calibration[:batch_size].clone())
     finally:
         for handle in handles:
             handle.remove()
