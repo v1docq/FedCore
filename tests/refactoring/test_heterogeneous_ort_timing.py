@@ -78,10 +78,10 @@ def test_timing_keeps_separate_samples_and_exact_call_charges(tmp_path, monkeypa
         path.write_bytes(raw)
         return sha256(raw).hexdigest()
 
-    config["pilot_sha256"] = "pilot"
-    digest = write(tmp_path / "config.json", config)
+    sealed_config = dict(config, pilot_sha256="pilot")
+    digest = write(tmp_path / "config.json", sealed_config)
     for index, row in enumerate(windows, 1):
-        prepared = _window(config, index, row["metrics"])
+        prepared = _window(sealed_config, index, row["metrics"])
         directory = tmp_path / f"window-{index}"
         directory.mkdir()
         admission = dict(prepared["admission"], pid=index)
