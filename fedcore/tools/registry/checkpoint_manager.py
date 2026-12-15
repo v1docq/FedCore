@@ -322,8 +322,10 @@ def _describe_model(model, seen, path):
     if isinstance(model, LoRALayer):
         if type(model) not in (LoRALayer, Linear, Embedding, Conv2d):
             return None
-        if model.merged:
-            raise CheckpointError('Unmerge LoRA before saving a restorable adapter checkpoint')
+        # state_dict saves the unmerged base. Replaying only active adapters
+        # cannot reproduce a disabled or inactive adapter folded into the base.
+        if model.merged and (model.disable_adapters or not set(model.merged_adapters) <= set(model.active_adapters)):
+            raise CheckpointError('Unmerge inactive LoRA adapters before saving a checkpoint')
         return {'type': 'LoRA', 'base': _describe_model(model.base_layer, seen, path + '.base_layer' if path else 'base_layer'),
                 'adapters': [{'name': name, 'r': rank, 'alpha': model.lora_alpha[name],
                               'dropout': getattr(model.lora_dropout[name], 'p', 0.)} for name, rank in model.r.items()],

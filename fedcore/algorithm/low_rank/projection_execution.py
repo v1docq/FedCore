@@ -149,7 +149,7 @@ def collect_espace_backward(model,target_paths,examples,passport,spec,*,max_work
                 raise ProjectionProfileError("ESPACE requires one tensor input per target invocation")
             value = args[0]
             captured_bytes = sum(t.numel()*t.element_size() for t in captured.values())
-            if matrix_reserve+8*(captured_bytes+value.numel()*value.element_size()) > max_workspace_bytes:
+            if matrix_reserve+sample_bytes+8*(captured_bytes+value.numel()*value.element_size()) > max_workspace_bytes:
                 raise ProjectionProfileError("ResourceLimitExceeded: individual ESPACE activation")
             # A distinct edge isolates this invocation from other consumers.
             # Keep its upstream graph when earlier targets also need gradients.
@@ -167,9 +167,13 @@ def collect_espace_backward(model,target_paths,examples,passport,spec,*,max_work
                 raise ProjectionProfileError("ESPACE input and observed-label batch axes must match on CPU")
             batches += 1
             for index in range(len(inputs)):
+                sample = inputs[index:index+1].detach()
+                sample_bytes = sample.numel() * sample.element_size()
+                if matrix_reserve + sample_bytes > max_workspace_bytes:
+                    raise ProjectionProfileError("ResourceLimitExceeded: ESPACE input copy")
                 captured.clear()
                 with torch.enable_grad():
-                    prediction = work(inputs[index:index+1].detach())
+                    prediction = work(sample.clone())
                     if set(captured) != set(selected):
                         raise ProjectionProfileError("An ESPACE target was not executed")
                     loss = observed_loss(prediction,labels[index:index+1].detach(),spec.loss,spec.reduction)
