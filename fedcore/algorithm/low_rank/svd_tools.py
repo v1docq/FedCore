@@ -35,7 +35,27 @@ def _load_svd_params(model,state_dict,prefix=''):
     for name,module in model.named_modules():
         if isinstance(module,IDecomposed):
             key = prefix + (name+'.' if name else '')
-            module.set_U_S_Vh(state_dict[key+'U'],state_dict[key+'S'],state_dict[key+'Vh'])
+            if key + 'weight' in state_dict:
+                # Dense inference weights are validated by the strict load below.
+                module.compose_mode = 'one_layer'
+                module.compose_weight_for_inference()
+                continue
+            u, vh = state_dict[key + 'U'], state_dict[key + 'Vh']
+            if module.U is None:
+                shape = module._weight_to_matrix(module.weight).shape
+            else:
+                shape = module.U.shape[:-1] + module.Vh.shape[-1:]
+            if (u.ndim != len(shape) or u.shape[:-1] != shape[:-1] or u.shape[-1] == 0
+                    or vh.shape != shape[:-2] + (u.shape[-1], shape[-1])):
+                raise ValueError(f'Incompatible factor dimensions for {name or "root"}')
+            s = state_dict.get(key + 'S')
+            if s is None:
+                # The saved right factor already includes S. Do not multiply by it again.
+                module.set_U_S_Vh(u, u.new_ones(u.shape[:-2] + (u.shape[-1],)), vh)
+                module.compose_mode = 'two_layers'
+                module.compose_weight_for_inference()
+            else:
+                module.set_U_S_Vh(u, s, vh)
 
 
 def load_svd_state_dict(model,decomposing_mode,state_dict_path,compose_mode=None,decomposer_params=None):
