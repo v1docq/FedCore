@@ -269,8 +269,8 @@ class LowRankModel(BaseCompressionModel):
         #     flat_llm = FlatLLM()
         #     model = flat_llm.reassemble(model, architecture=model_type, tokenizer=tokenizer)
 
-    def load_model(self, model, state_dict_path: str) -> None:
-        """Load a decomposed (SVD-based) checkpoint into a model.
+    def load_model(self, model, state_dict_path: str) -> nn.Module:
+        """Load a decomposed checkpoint and return the restored model, including a replaced root.
 
         The method uses :func:`load_svd_state_dict` to restore a state dict
         that already contains low-rank–decomposed parameters, and then moves
@@ -284,14 +284,15 @@ class LowRankModel(BaseCompressionModel):
             Path to the serialized state dict file containing decomposed
             parameters.
         """
-        load_svd_state_dict(
+        restored = load_svd_state_dict(
             model=model,
             state_dict_path=state_dict_path,
             decomposing_mode=self.decomposing_mode,
             compose_mode=self.compose_mode,
             decomposer_params=self.decomposer_params,
         )
-        model.to(self.device)
+        self.model_after = restored.to(self.device)
+        return self.model_after
 
     # def predict_for_fit(self, input_data, output_mode: str = 'fedcore'):
     #     """Return model after training."""

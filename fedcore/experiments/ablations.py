@@ -414,9 +414,9 @@ def run_training_cost_controls(bundle, protocol, output_dir, *, lora_rank=1, bac
     from fedcore.models.network_modules.layers.lora import LoRALayer
     from .measurement import measure_artifact
     class MeasuredQAT(BaseQuantizer):
-        def _train_qat(self, input_data):
+        def _train_qat(self, input_data, first_epoch):
             self.updated_parameter_count = sum(p.numel() for p in self.quant_model.parameters() if p.requires_grad)
-            return super()._train_qat(input_data)
+            return super()._train_qat(input_data, first_epoch)
     if bundle.task != "classification":
         raise ValueError("Native BaseLoRA and soft-logit KD require tensor classification in this suite")
     if protocol.finetune_epochs < 1:
