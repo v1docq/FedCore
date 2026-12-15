@@ -110,9 +110,15 @@ def build_protocol(started, source, matrix, observation, approved_plan, auditor,
     git_revision = require_launch_revision(source_revision)
     if sha(published_inventory) != PUBLISHED_INVENTORY_SHA256:
         raise ValueError("Local-2 inventory differs from the original published Git blob")
+    source_protocol = source.parent / "protocol.json"
+    source_bytes = source_protocol.read_bytes()
+    source_digest = hashlib.sha256(source_bytes).hexdigest()
+    published_digests = {row["path"]: row["sha256"] for row in read_json(published_inventory)}
+    if published_digests.get("protocol.json") != source_digest:
+        raise ValueError("Published local-2 protocol differs from its archived digest")
+    source_env = json.loads(source_bytes)["environment"]
     environment = supported_environment()
     observation_files = check_observation(observation, environment)
-    source_env = read_json(source.parent / "protocol.json")["environment"]
     # Editable installs can expose identical metadata twice in the original
     # checkout. The executed FedCore source has a separate file-by-file seal.
     packages = sorted({(dist.metadata["Name"], dist.version) for dist in importlib.metadata.distributions()})
@@ -131,7 +137,7 @@ def build_protocol(started, source, matrix, observation, approved_plan, auditor,
                 observation_receipt=str(observation), independent_auditor=str(auditor),
                 pinned_files={**observation_files, str(approved_plan): sha(approved_plan),
                     str(PLAN): sha(PLAN), str(published_inventory): PUBLISHED_INVENTORY_SHA256,
-                    str(auditor): AUDITOR_SHA256},
+                    str(auditor): AUDITOR_SHA256, str(source_protocol): source_digest},
                 source_files=files, source_normalization="LF-normalized Python source bytes",
                 source_sha256=protocol_digest(files),
                 source_root=str(source), matrix_source_root=str(matrix),

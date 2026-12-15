@@ -43,8 +43,11 @@ def test_admission_pins_original_inventory_and_executable_revision(checkout, mon
     inventory = tmp_path / "artifact-manifest.json"
     approved = tmp_path / "План локальных экспериментов FedCore — 2026-12-02.md"
     auditor = tmp_path / "audit.py"
-    (tmp_path / "protocol.json").write_text(json.dumps({"environment": {"packages": []}}), encoding="utf-8")
-    for item in (inventory, approved, auditor):
+    source_protocol = tmp_path / "protocol.json"
+    original = json.dumps({"environment": {"packages": []}}).encode()
+    source_protocol.write_bytes(original)
+    inventory.write_text(json.dumps([{"path": "protocol.json", "sha256": ms.sha(source_protocol)}]))
+    for item in (approved, auditor):
         item.write_bytes(b"fixture")
     expected = ms.sha(inventory)
     monkeypatch.setattr(ms, "PUBLISHED_INVENTORY_SHA256", expected)
@@ -68,13 +71,21 @@ def test_admission_pins_original_inventory_and_executable_revision(checkout, mon
     assert protocol["pinned_files"][str(inventory)] == expected
     assert witness_calls == [inventory]
     ms.verify_frozen(protocol)
+    source_protocol.write_bytes(original + b" ")
+    with pytest.raises(ValueError, match="Published local-2 protocol"):
+        ms.build_protocol(1., source, tmp_path, observation, approved, auditor,
+                          source_revision=head, published_inventory=inventory)
+    with pytest.raises(ValueError, match="Frozen file changed"):
+        ms.verify_frozen(protocol)
+    source_protocol.write_bytes(original)
+    previous_inventory = inventory.read_bytes()
     inventory.write_bytes(b"modified")
     with pytest.raises(ValueError, match="published Git blob"):
         ms.build_protocol(1., source, tmp_path, observation, approved, auditor,
                           source_revision=head, published_inventory=inventory)
     with pytest.raises(ValueError, match="Frozen file changed"):
         ms.verify_frozen(protocol)
-    inventory.write_bytes(b"fixture")
+    inventory.write_bytes(previous_inventory)
     commit(repo)
     with pytest.raises(ValueError, match="Frozen checkout revision"):
         ms.verify_frozen(protocol)
