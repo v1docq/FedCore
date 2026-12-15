@@ -57,6 +57,12 @@ def replay(root, destination, reference_analysis=None):
     root, destination = Path(root).resolve(), Path(destination).resolve()
     if destination.exists():
         raise ValueError("Replay destination must be fresh")
+    reference = (Path(reference_analysis) if reference_analysis is not None else root / "analysis").resolve()
+    if reference == destination:
+        raise ValueError("Reference analysis and replay destination must be distinct")
+    compare_reference = reference.is_dir()
+    if reference_analysis is not None and not compare_reference:
+        raise ValueError("Explicit reference analysis must already exist")
     original_run_path, protocol_path = root / "run.json", root / "protocol.json"
     original_run_bytes = original_run_path.read_bytes()
     original_run = json.loads(original_run_bytes)
@@ -100,9 +106,8 @@ def replay(root, destination, reference_analysis=None):
             restored_profile["stages"][stage]["relative_path"] = old_profile["stages"][stage]["relative_path"]
     if restored != original_run:
         raise ValueError("Temporary index changed fields beyond relative-path separators")
-    reference = Path(reference_analysis).resolve() if reference_analysis else root / "analysis"
     comparisons = []
-    if reference.exists():
+    if compare_reference:
         for name in OUTPUTS:
             expected, actual = reference / name, destination / name
             identical = semantic_output(expected) == semantic_output(actual)
@@ -121,7 +126,7 @@ def replay(root, destination, reference_analysis=None):
         "only_index_field_changes": "profiles[].stages.*.relative_path backslash to slash",
         "references": references,
         "numerical_status_invariance": {"verified_against_existing_analysis": bool(comparisons),
-            "files": comparisons, "without_reference_basis": "exact same protocol/result/resources bytes and frozen analyzer"},
+            "files": comparisons, "without_reference_basis": "same protocol/result/resources bytes checked by the current analyzer"},
         "scope": "transport compatibility only; no new timings, training, thresholds, or metric selection"}
     (destination / "replay-path-normalization.json").write_text(json.dumps(provenance, ensure_ascii=False,
         sort_keys=True, indent=2, allow_nan=False) + "\n", encoding="utf-8")

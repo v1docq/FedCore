@@ -388,7 +388,7 @@ def verify(output):
 
 
 def run(output):
-    output = Path(output)
+    output = Path(output).resolve()
     protocol = verify(output)
     if (output / "run.json").exists():
         raise ProtocolError("Completed run cannot be repeated")

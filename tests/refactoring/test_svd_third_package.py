@@ -1,5 +1,6 @@
 """Contract tests for exact-factor materialization and finite local execution."""
 import json
+from pathlib import Path
 
 import pytest
 import torch
@@ -116,3 +117,30 @@ def test_freeze_invalid_preflight_never_creates_archive(tmp_path, seconds):
     with pytest.raises(ProtocolError):
         packet.freeze(path, tmp_path / "first", seconds)
     assert not path.exists()
+
+
+@pytest.mark.parametrize("absolute", [False, True])
+def test_run_records_relative_paths_from_the_resolved_output(tmp_path, monkeypatch, absolute):
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / "run"
+    root.mkdir()
+    (root / "ledger.json").write_text("{}", encoding="utf-8")
+    protocol = {"protocol_sha256": "frozen", "environment": {"external_gpu": {"gpu": {"name": "local fixture"}}}}
+    monkeypatch.setattr(packet, "verify", lambda _output: protocol)
+    monkeypatch.setattr(packet, "PROFILES", [("cpu", 64)])
+
+    def retain_failed_attempt(output, job, _ledger):
+        directory = Path(job["directory"])
+        assert directory.parent.parent == output.resolve()
+        directory.mkdir(parents=True)
+        (directory / "result.json").write_text("{}", encoding="utf-8")
+        return {"status": "failed", "records": []}
+
+    monkeypatch.setattr(packet, "monitored", retain_failed_attempt)
+    result = packet.run(root if absolute else Path("run"))
+    stages = result["profiles"][0]["stages"]
+    assert list(stages) == ["pilot"]
+    saved_path = Path(stages["pilot"]["relative_path"])
+    assert saved_path == Path("attempts", "pilot-cpu-b64", "result.json")
+    assert (root / saved_path).is_file()
+    assert packet.read_json(root / "run-progress.json")["profiles"][0]["stages"] == stages

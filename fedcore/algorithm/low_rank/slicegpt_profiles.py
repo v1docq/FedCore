@@ -177,6 +177,10 @@ def _costs(model, widths):
 
 @_isolated
 def plan_slicegpt(model, spec, calibration=None):
+    return _plan_slicegpt(model, spec, calibration, None)[0]
+
+
+def _plan_slicegpt(model, spec, calibration, verification_inputs):
     if type(spec) is not SliceGPT:
         raise SliceGPTProfileError("SliceGPT requires its explicit architecture spec")
     _preflight(model, max_peak_bytes=spec.max_peak_bytes)
@@ -190,23 +194,27 @@ def plan_slicegpt(model, spec, calibration=None):
     # output graph, eigensolver/bases, two sets of retained/canonical signals,
     # attention logits and verification logits. LAPACK/allocator overhead excluded.
     d = model.d_model; boundaries = len(widths); size = model.embedding.weight.element_size()
-    max_b = max(2, max((v.shape[0] for v in batches), default=2))
-    max_t = max(7, max((v.shape[1] for v in batches), default=7))
+    probes = _calibration(verification_inputs, model, spec, required=False)[0]
+    # Verification runs independently and contributes no calibration statistics.
+    shapes = [(2, 7)] + [tuple(v.shape) for v in batches + probes]
+    max_bt = max(b * t for b, t in shapes)
+    max_btt = max(b * t * t for b, t in shapes)
     inner = (model.num_heads + 2 * model.num_kv_heads) * model.head_dim
-    latent_activations = size * max_b * max_t * (
+    latent_activations = size * max_bt * (
         4 * inner + 4 * model.num_heads * model.head_dim + 6 * model.intermediate_size + 6 * d)
     full_cost = _costs(model, (d,) * boundaries)[1]
     floor = (2 * source_bytes + full_cost + tensor_bytes + 8 * d * d * (boundaries + 12)
-             + 8 * tokens * d * 4 + size * max_b * max_t * max_t * model.num_heads * 6
-             + size * max_b * max_t * model.vocab_size * 4 + latent_activations)
+             + 8 * tokens * d * 4 + size * max_btt * model.num_heads * 6
+             + size * max_bt * model.vocab_size * 4 + latent_activations)
     if floor > spec.max_peak_bytes:
         raise SliceGPTProfileError("ResourceLimitExceeded: SliceGPT graph/eigensolver/attention reservation")
     names = ("embedding",) + tuple(f"blocks.{i}.output" for i in range(2 * model.num_layers))
-    return SliceGPTPlan("dedicated_causal_rms_transformer_v1", d, widths, names,
+    plan = SliceGPTPlan("dedicated_causal_rms_transformer_v1", d, widths, names,
         _fingerprint(model), fingerprint, samples, tokens, parameters, tensor_bytes,
         floor, spec.max_peak_bytes, tied_head_policy=(
             "shared_compact_embedding_with_explicit_head_bridge" if model.tie_word_embeddings
             else "materialized_compact_untied_head"))
+    return plan, batches, probes or batches
 
 
 def _finite(value, label):
@@ -379,12 +387,9 @@ def _initial_rotation_gate(model, batches, spec, probes):
 @torch.no_grad()
 def transform_slicegpt(model, calibration, spec, *, verification_inputs=None):
     started = time.perf_counter()
-    plan = plan_slicegpt(model, spec, calibration)
-    batches, calibration_hash, _, _ = _calibration(calibration, model, spec)
-    # Bounds apply equally to extra verification data.
-    if verification_inputs is not None:
-        _calibration(verification_inputs, model, spec)
-    probes = batches if verification_inputs is None else verification_inputs
+    plan, batches, probes = _plan_slicegpt(model, spec, calibration, verification_inputs)
+    if not batches:
+        raise SliceGPTProfileError("SliceGPT calibration token tensors are required")
     initial_verification = _initial_rotation_gate(model, batches, spec, probes)
     dtype = model.embedding.weight.dtype; d = model.d_model
     canonical = [model.embedding(tokens).detach() for tokens in batches]
@@ -441,7 +446,7 @@ def transform_slicegpt(model, calibration, spec, *, verification_inputs=None):
         "pre_slicing_equivalence_gate": initial_verification,
         "approximation": approximation, "statistics": statistics,
         "provenance": {"source_fingerprint": plan.source_fingerprint,
-            "calibration_fingerprint": calibration_hash, "calibration_role": "calibration",
+            "calibration_fingerprint": plan.calibration_fingerprint, "calibration_role": "calibration",
             "calibration_order": "explicit_input_batch_order", "samples": plan.calibration_samples,
             "tokens": plan.calibration_tokens, "statistics_dtype": "float64",
             "padding": "all_supplied_tokens_valid",

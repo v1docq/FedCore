@@ -140,7 +140,7 @@ def test_invalid_selection_refuses_without_mutating_source(targets):
         assert torch.equal(model.state_dict()[key], value)
 
 
-@pytest.mark.parametrize("ranks", [{"0": 1, "2": 1}, {"0": 0}, {"0": True}, {"0": 99}])
+@pytest.mark.parametrize("ranks", [None, {"0": 1, "2": 1}, {"0": 0}, {"0": True}, {"0": 99}])
 def test_invalid_rank_map_cannot_silently_fall_back(ranks):
     bundle = build_bundle("mlp", 41)
     with pytest.raises(ProtocolError):
