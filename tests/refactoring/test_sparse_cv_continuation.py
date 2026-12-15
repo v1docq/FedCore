@@ -4,6 +4,7 @@ import copy
 from dataclasses import asdict
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -16,7 +17,9 @@ from hypothesis import given, settings, strategies as st
 from fedcore.experiments import cv_sparse_continuation as module
 
 
-RAW = Path(__file__).resolve().parents[2]/'docs/svd_compression/results/a100-pilot-2-2026-10-22/raw'
+RESULTS = Path(os.environ.get(
+    'FEDCORE_A100_TEST_ARCHIVES', Path(__file__).resolve().parents[2]/'docs/svd_compression/results'))
+RAW = RESULTS/'a100-pilot-2-2026-10-22/raw'
 
 
 def parent_report():
