@@ -406,7 +406,7 @@ class DobiObjective:
                 for start in range(0, len(calibration), batch_size):
                     captured.clear()
                     block = calibration[start:start + batch_size]
-                    model(block)
+                    model(block.clone())
                     if captured != set(self.layers):
                         raise NumericalDomainViolation("Dobi-SVD export did not observe every target")
                     observed_batches.append(_digest(block))

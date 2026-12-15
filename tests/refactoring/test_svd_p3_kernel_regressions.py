@@ -47,3 +47,23 @@ def test_espace_normalization_preserves_nonzero_rows_at_extreme_scales(scale):
     torch.testing.assert_close(stats.matrix, torch.diag(rows.new_tensor([2., 1.])) / 3)
     p = select_espace_projector(stats, 1).basis
     torch.testing.assert_close(p @ p.T, torch.diag(rows.new_tensor([1., 0.])))
+
+
+def test_pela_teacher_and_student_use_independent_inputs():
+    student = nn.Sequential(nn.LeakyReLU(.5, inplace=True), FactorizedLinear(1, 1, 1, bias=False))
+    teacher = nn.Sequential(nn.LeakyReLU(.5, inplace=True), nn.Linear(1, 1, bias=False))
+    with torch.no_grad():
+        student[1].left.weight.fill_(1)
+        student[1].right.weight.fill_(1)
+        teacher[1].weight.fill_(1)
+    x = torch.tensor([[-2.]])
+    spec = PELA(block_map=(("1", "1"),), regularizer_weight=0.)
+    objective = PELARecoveryObjective(student, teacher, spec, ("1",))
+    objective.validate_features(x)
+    assert x.item() == -2
+    with objective:
+        loss = objective(student, x, torch.zeros_like(x))
+        loss.backward()
+    assert x.item() == -2
+    assert loss.item() == 1
+    assert student[1].left.weight.grad.item() == 2
