@@ -8,10 +8,22 @@ from .heterogeneous_local import (
     MODEL_SHA, PILOT_SEQUENCE, RECIPES, RECOVERY_UPDATES, _check_artifact,
     bounded_request, pilot_gate, publish, require_time, sha,
 )
+from .heterogeneous_runtime import RecoveryConfig, recovery_tape
 
 
 def _json(path):
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _cycle_durations(*workspaces):
+    recorded = {}
+    for work in workspaces:
+        for line in (work / "pilot.jsonl").read_text(encoding="utf-8").splitlines():
+            row = json.loads(line)
+            if row["name"] in recorded:
+                raise ValueError("Duplicated cycle in the previous pilot journals")
+            recorded[row["name"]] = row["seconds"]
+    return recorded
 
 
 def _prior_context(pilot_path):
@@ -46,6 +58,8 @@ def _prior_context(pilot_path):
             or pilot_gate(pilot["rows"]) != pilot["gate"]
             or not pilot["gate"]["repeats_match"]):
         raise ValueError("The previous pilot must contain the eleven verified cycles")
+    if _cycle_durations(original, continuation) != {name: row["seconds"] for name, row in pilot["rows"].items()}:
+        raise ValueError("The previous cycle duration differs from the original journals")
     return pilot, original, continuation, failure
 
 
@@ -103,6 +117,20 @@ def _verify_pair(standard, alternative, output, calibration_sha):
     return identity
 
 
+def _verify_recovery_tape(cv, *workspaces):
+    # Historical plans pin the implementation. They predate serialized tapes.
+    neighbors = ("heterogeneous_data.py", "heterogeneous_runtime.py")
+    for work in workspaces:
+        sources = _json(work.parent / "plan.json")["source_files"]
+        for name in neighbors:
+            if sources.get(f"fedcore/experiments/{name}") != sha(Path(__file__).with_name(name)):
+                raise ValueError("The previous recovery tape implementation differs")
+    config = RecoveryConfig(updates=200)
+    expected = recovery_tape(cv.data.roles.fit, model_seed=20261124, config=config)
+    if cv.config != config or cv.tape != expected:
+        raise ValueError("The current recovery tape differs from the previous pilot")
+
+
 def complete_q_only(cv, output, pilot_path, deadline):
     """One new recovery and two checked exports; first leave historical evidence sealed."""
     from fedcore.algorithm.heterogeneous import genotype_payload
@@ -111,6 +139,7 @@ def complete_q_only(cv, output, pilot_path, deadline):
     source, original, continuation, previous_failure = _prior_context(pilot_path)
     if source["roles_sha"] != cv.data.roles.sha256 or source["calibration_rows"] != 2000:
         raise ValueError("The previous data roles do not match the current sealed roles")
+    _verify_recovery_tape(cv, original, continuation)
     genotypes = fixed_genotypes(cv.space, RECIPES)
     recipes = {name: genotype_payload(value) for name, value in genotypes.items()}
     for work in (original, continuation):
