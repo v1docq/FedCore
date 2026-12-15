@@ -12,10 +12,13 @@ from fedcore.experiments.svd_rank_policies import (
 )
 
 
-def observations(operators,grids,*,score_name="validation_kl",graph_version="graph0",statistics_id="stats0"):
+def observations(operators,grids,*,score_name="validation_kl",graph_version="graph0",statistics_id="stats0",family="afm"):
+    schedule, _ = rank_candidate_schedule(family, operators, grids, baseline_id="trained0", checkpoint_id="checkpoint0")
+    cases = [(op, rank) for op in operators for rank in grids[op.path]]
     return tuple(IsolatedRankEvaluation(op.path,rank,1/rank,
                  exact_unique_cost(op.storages(rank)),"trained0",score_name,"minimize","validation",
-                 "checkpoint0",graph_version,statistics_id) for op in operators for rank in grids[op.path])
+                 "checkpoint0",graph_version,statistics_id,candidate_id=candidate.candidate_id)
+                 for (op, rank), candidate in zip(cases, schedule))
 
 
 def test_isolated_schedules_share_prospective_baseline_and_use_explicit_per_path_ranks():
@@ -39,7 +42,7 @@ def test_actual_integer_budget_includes_affine_bias_maps_and_fixed_model(family)
                RankOperatorCost("two",(2,4),2,4,(map_storage,)))
     grid={"one":(1,2),"two":(1,2)}
     fixed=(StorageCost("untouched",5),)
-    data=observations(operators,grid)
+    data=observations(operators,grid,family=family)
     # rank1/rank1: 7+6+3+2+shared-map6+fixed5=29; 2/1 costs36.
     plan=select_isolated_ranks(family,operators,grid,data,36,fixed_storages=fixed)
     assert isinstance(plan,RankSelectionPlan)
@@ -60,6 +63,10 @@ def test_isolated_tables_require_every_rank_same_checkpoint_and_true_complete_co
     for bad in (data[:-1],data+data[:1]):
         with pytest.raises(ValueError,match="complete declared"):
             select_isolated_ranks("afm",operators,grid,bad,100)
+    with pytest.raises(ValueError,match="scheduled candidate"):
+        select_isolated_ranks("asvd",operators,grid,data,100)
+    with pytest.raises(ValueError,match="method options"):
+        select_isolated_ranks("afm",operators,grid,data,100,method_options={"center":False})
     for field,value in (("baseline_id","other"),("checkpoint_id","other"),("graph_version","other")):
         with pytest.raises(ValueError,match="cannot mix"):
             select_isolated_ranks("afm",operators,grid,(data[0],replace(data[1],**{field:value})),100)
@@ -149,7 +156,7 @@ def test_byte_budget_is_emitted_with_its_own_interpreter_key():
     operators=(RankOperatorCost("one",(3,4),bytes_per_element=8),)
     grid={"one":(1,2)}
     data=tuple(replace(e,cost=exact_unique_cost(operators[0].storages(e.rank),"bytes"))
-               for e in observations(operators,grid,score_name="validation_loss"))
+               for e in observations(operators,grid,score_name="validation_loss",family="asvd"))
     allowance=drone_time_allowances({"one":1.},.1)[0]
     operations=(
         lambda:select_isolated_ranks("asvd",operators,grid,data,112,unit="bytes").candidate,

@@ -180,7 +180,11 @@ def train_model(model, split, task, *, epochs, batch_size, learning_rate, device
     for hook in ('before_step', 'after_step'):
         if batch_objective is not None and hasattr(batch_objective, hook) and not callable(getattr(batch_objective, hook)):
             raise ProtocolError('Training transition hooks must be callable')
-    split.verify_integrity()
+    declare = getattr(batch_objective, 'declare_training_data', None)
+    if callable(declare):
+        declare(split.manifest())
+    else:
+        split.verify_integrity()
     model.to(device)
     loader = DataLoader(TensorDataset(split.x, split.y), batch_size=batch_size, shuffle=True,
                         generator=torch.Generator().manual_seed(seed))
@@ -367,8 +371,11 @@ def apply_candidate(model, bundle, protocol, candidate):
     from fedcore.algorithm.low_rank.topology import inspect_topology
     if inspect_topology(model).storage_aliases:
         raise UnsupportedOperation("Candidate copying does not support shared storage views")
-    model = copy.deepcopy(model)
     method, parameters = candidate.method, json_value(candidate.parameters)
+    # Weighted SVD preflights its live buffers before producing its own copy.
+    # Each step of a nonempty chain also returns an independent result.
+    if method not in ("weighted_svd", "chain"):
+        model = copy.deepcopy(model)
     if method == "chain":
         steps = []
         for step in candidate.chain:
@@ -480,8 +487,9 @@ def apply_candidate(model, bundle, protocol, candidate):
         if type(spec) is Bolaco:
             # Explicit group IDs, never silently inferred from task labels.
             groups = parameters.get('group_ids')
-            if groups is None:
-                raise ProtocolError('Bolaco requires explicit calibration group_ids')
+            if not isinstance(groups, list) or not groups or any(
+                    type(group) is not int or not -(2**63) <= group < 2**63 for group in groups):
+                raise ProtocolError('Bolaco requires calibration integer group_ids in the int64 range')
             options['group_labels']=torch.tensor(groups,dtype=torch.long)
         if type(spec) is SVDLLMV5:
             if parameters.get('finetune_epochs',0)!=0 or 'gfm_feature_path' in parameters:

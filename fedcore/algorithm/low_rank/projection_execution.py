@@ -65,6 +65,8 @@ def plan_projection(model,spec,*,rank=None,rank_ratio=None,parameter_fraction=No
     if type(spec) is CTRAFM:
         if type(model) is not CTRFieldGraph:
             raise ProjectionProfileError("CTRAFM requires CTRFieldGraph with all consumers declared")
+        if spec.updates:
+            raise ProjectionProfileError("CTRAFM field recovery updates are unsupported")
         model.validate_consumers()
         if set(dict(spec.field_ranks)) != set(model.fields):
             raise ProjectionProfileError("Every CTR field must have one declared rank")
@@ -146,11 +148,12 @@ def collect_espace_backward(model,target_paths,examples,passport,spec,*,max_work
             if path in captured or not args or not isinstance(args[0],torch.Tensor):
                 raise ProjectionProfileError("ESPACE requires one tensor input per target invocation")
             value = args[0]
-            if not value.requires_grad:
-                value = value.detach().requires_grad_(True)
             captured_bytes = sum(t.numel()*t.element_size() for t in captured.values())
             if matrix_reserve+8*(captured_bytes+value.numel()*value.element_size()) > max_workspace_bytes:
                 raise ProjectionProfileError("ResourceLimitExceeded: individual ESPACE activation")
+            # A distinct edge isolates this invocation from other consumers.
+            # Keep its upstream graph when earlier targets also need gradients.
+            value = value.clone().requires_grad_(True)
             captured[path] = value
             return (value,)+args[1:]
         handles.append(work.get_submodule(path).register_forward_pre_hook(capture))
@@ -203,10 +206,48 @@ def collect_espace_backward(model,target_paths,examples,passport,spec,*,max_work
             handle.remove()
 
 
-def _svd_pair(weight,rank):
+def _ctr_output_moments(model, layer, calibration, passport, batch_size, workspace):
+    """Stream centered moments without materializing all calibration outputs."""
+    from .statistics import empty_centered_moments, update_centered_moments, finish_centered_moments
+
+    width = layer.out_features
+    # Merge holds the running, batch and merged scatters plus intermediate
+    # sums and the correction. Reserve vectors and weights separately.
+    fixed = 8 * (6 * width**2 + 8 * width)
+    batch_bytes = min(len(calibration), batch_size) * calibration[0].numel() * calibration.element_size()
+    if fixed + batch_bytes > workspace:
+        raise ProjectionProfileError("ResourceLimitExceeded: CTR MLP scatter workspace")
+    state = empty_centered_moments(width, passport)
+
+    def check_batch(_module, args):
+        if len(args) != 1 or not isinstance(args[0], torch.Tensor) or args[0].ndim < 2:
+            raise ProjectionProfileError("CTR MLP requires a batched input tensor")
+        x = args[0]
+        rows = x.numel() // layer.in_features
+        # The layer output, float64 conversion, centered rows and weighted
+        # rows can coexist, along with observations and per-row weights.
+        live = batch_bytes + x.numel() * x.element_size() + rows * (4 * width + 2) * 8
+        if fixed + live > workspace:
+            raise ProjectionProfileError("ResourceLimitExceeded: CTR MLP output statistics")
+
+    def accumulate(_module, _args, output):
+        nonlocal state
+        state = update_centered_moments(state, output.reshape(-1, width))
+
+    with layer.register_forward_pre_hook(check_batch), layer.register_forward_hook(accumulate), torch.no_grad():
+        for batch in calibration.split(batch_size):
+            model(batch.clone())
+    if not state.count:
+        raise ProjectionProfileError("The selected CTR MLP layer was not executed")
+    return finish_centered_moments(state)
+
+
+def _svd_pair(weight,rank,*,rank_rtol=None):
     if rank == 0:
         return None,torch.zeros_like(weight)
     u,s,vh = torch.linalg.svd(weight.detach().double(),full_matrices=False)
+    if rank_rtol is not None and rank < len(s) and s[rank] > rank_rtol * s[0]:
+        raise ProjectionProfileError("Frozen dense intervention exceeds the selected rank")
     root = s[:rank].sqrt()
     pair = FactorPair((u[:,:rank]*root).to(weight),(root[:,None]*vh[:rank]).to(weight))
     return pair,pair.matrix()
@@ -286,18 +327,17 @@ def transform_projection(model,calibration,spec,*,rank=None,rank_ratio=None,para
                             "numerics":projector.diagnostics,"collection":stats.collection_manifest,
                             "implementation_variant":"bounded_cpu_selected_linear_observation_mean_v1"})
         elif type(spec) is CTRMLPAFM:
-            from .method_execution import _centered
             from .statistical_profiles import solve_affine_pca
-            rows = _collect_rows(work,layer,calibration,batch_size=batch_size,workspace=max_workspace_bytes,peak=max_peak_bytes,reserve=reserve)
-            output_rows = torch.nn.functional.linear(rows.to(layer.weight),layer.weight.detach(),None if layer.bias is None else layer.bias.detach())
-            answer = solve_affine_pca(layer.weight.detach(),layer.bias,_centered(output_rows,replace(passport,observation_point=path+".output")),step.rank)
+            moments = _ctr_output_moments(work, layer, calibration,
+                replace(passport, observation_point=path+".output"), batch_size, max_workspace_bytes)
+            answer = solve_affine_pca(layer.weight.detach(), layer.bias, moments, step.rank)
             cls = FactorizedLinear if spec.nonlinear_variant == "linear_v1" else ReLUFactorizedLinear
             replacements[path] = cls.from_factors(FactorPair(answer.left,answer.right),answer.bias)
             records.append({"path":path,"rank":step.rank,"nonlinear_variant":spec.nonlinear_variant,
                 "linearly_equivalent_to_affine_pca":spec.nonlinear_variant == "linear_v1",
                 "recovery_scope":"selected_factor_parameters",
                 "affine_pca":answer.manifest,"source":CTR_SOURCE})
-            del rows,output_rows,answer
+            del moments,answer
         else:
             pair,dense = _svd_pair(layer.weight,step.rank)
             if type(spec) is LASER:
@@ -606,9 +646,17 @@ def export_laser_compact(model,target_path,rank,*,max_workspace_bytes=256*1024**
         raise ProjectionProfileError("LASER compact export requires a positive economical rank")
     if 8*(8*m*n+4*m*m+4*n*n) > max_workspace_bytes:
         raise ProjectionProfileError("ResourceLimitExceeded: LASER export factorization")
-    pair,dense = _svd_pair(layer.weight,rank)
-    tolerance = 1e-5 if layer.weight.dtype == torch.float32 else 1e-10
-    if not torch.allclose(dense,layer.weight,rtol=tolerance,atol=tolerance):
+    weight = layer.weight.detach()
+    # Use the source precision's relative numerical rank threshold. Check
+    # the installed product too, including underflow after casting factors.
+    rtol = max(m, n) * torch.finfo(weight.dtype).eps
+    pair,dense = _svd_pair(weight,rank,rank_rtol=rtol)
+    scale = weight.abs().amax().double()
+    if scale == 0:
+        scale = 1.
+    reference = weight.double() / scale
+    residual = dense.double() / scale - reference
+    if not bool(torch.linalg.vector_norm(residual) <= rtol * torch.linalg.vector_norm(reference)):
         raise ProjectionProfileError("Frozen dense intervention is not represented by the selected rank")
     work = deepcopy(model)
     replacement = FactorizedLinear.from_factors(pair,layer.bias)

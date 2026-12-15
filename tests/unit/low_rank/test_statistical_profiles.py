@@ -256,3 +256,12 @@ def test_calibration_refuses_test_split_and_nonfinite_inputs():
         channel_abs_statistics(torch.eye(2), passport(data_role="test"))
     with pytest.raises(ValueError, match="finite"):
         ledoit_wolf_metric(torch.tensor([[1., float("nan")]]), passport())
+
+
+@pytest.mark.parametrize("scale", [1e-100, 1e100])
+def test_ledoit_wolf_shrinkage_is_scale_invariant_with_finite_covariance(scale):
+    rows = torch.tensor([[1., 2., 4.], [3., 4., 5.], [8., -2., 6.], [4., 7., 2.]], dtype=torch.float64)
+    base = ledoit_wolf_metric(rows, passport())
+    actual = ledoit_wolf_metric(rows * scale, passport())
+    assert actual.shrinkage == pytest.approx(base.shrinkage, rel=1e-12)
+    torch.testing.assert_close(actual.covariance / scale / scale, base.covariance)
