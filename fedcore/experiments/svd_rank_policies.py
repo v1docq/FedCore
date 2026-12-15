@@ -162,7 +162,7 @@ def rank_candidate_schedule(family,operators,rank_grid,*,method_options=None,
                        "score_semantics":"isolated_observed"}
 
 
-def _evaluations(operators,grids,evaluations,unit):
+def _evaluations(operators,grids,evaluations,unit,family,method_options):
     _execution_unit(unit)
     evaluations=tuple(evaluations)
     if not evaluations or any(not isinstance(e,IsolatedRankEvaluation) for e in evaluations):
@@ -182,7 +182,12 @@ def _evaluations(operators,grids,evaluations,unit):
     for op in operators:
         if len({e.statistics_id for e in evaluations if e.path==op.path})!=1:
             raise ValueError("every rank of one operator must use the same calibration statistics snapshot")
-    return {(e.path,e.rank):e for e in evaluations},evaluations[0]
+    observed = {(e.path,e.rank):e for e in evaluations}
+    for (path, rank), evaluation in observed.items():
+        expected = _candidate(family, {path: rank}, method_options).candidate_id
+        if evaluation.candidate_id != expected:
+            raise ValueError("rank observation does not match the scheduled candidate and method options")
+    return observed,evaluations[0]
 
 
 def select_isolated_ranks(family,operators,rank_grid,evaluations,budget,*,
@@ -195,11 +200,7 @@ def select_isolated_ranks(family,operators,rank_grid,evaluations,budget,*,
     search, not the sum objective as a fictitious joint observation.
     """
     operators,grids=_operators(operators,rank_grid)
-    observed,context=_evaluations(operators,grids,evaluations,unit)
-    for (path, rank), evaluation in observed.items():
-        expected = _candidate(family, {path: rank}, method_options).candidate_id
-        if evaluation.candidate_id != expected:
-            raise ValueError("rank observation does not match the scheduled candidate and method options")
+    observed,context=_evaluations(operators,grids,evaluations,unit,family,method_options)
     tables=tuple(CandidateTable(f"target:{op.path}",tuple(
         CandidateOption(f"rank:{rank:012d}",(rank,),observed[op.path,rank].score,op.storages(rank))
         for rank in grids[op.path]),(op.path,),(min(op.shape),)) for op in operators)
@@ -286,7 +287,7 @@ def select_drone_step(operator,rank_grid,evaluations,allowance,*,reference_loss,
     if allowance.loss_growth<0 or type(strict) is not bool or not statistics_id:
         raise ValueError("explicit nonnegative allowance, comparison policy and current statistics id required")
     operators,grids=_operators((operator,),{operator.path:rank_grid})
-    observed,context=_evaluations(operators,grids,evaluations,unit)
+    observed,context=_evaluations(operators,grids,evaluations,unit,"drone",method_options)
     if (context.baseline_id!=baseline_id or context.checkpoint_id!=checkpoint_id
             or context.graph_version!=graph_version or context.score_direction!="minimize"
             or context.score_name not in ("loss","validation_loss")

@@ -86,7 +86,16 @@ def model_state_hash(model):
         if isinstance(value, torch.dtype):
             return str(value)
         return json_value(value)
-    return stable_hash({"architecture": str(model), "state": describe(model.state_dict())})
+    state = model.state_dict()
+    identity = {"architecture": str(model), "state": describe(state)}
+    # Keep the existing identity for fully trainable models without extra buffers.
+    frozen = [name for name, parameter in model.named_parameters() if not parameter.requires_grad]
+    buffers = {name: describe(value) for name, value in model.named_buffers() if name not in state}
+    if frozen:
+        identity["frozen_parameters"] = sorted(frozen)
+    if buffers:
+        identity["nonpersistent_buffers"] = buffers
+    return stable_hash(identity)
 
 
 @contextmanager
@@ -791,7 +800,7 @@ class ExperimentRunner:
                 with _seeded(self.protocol.seed, self.protocol.device):
                     model, evidence = apply_candidate(self.baseline_model, self.bundle, self.protocol, candidate)
                 record["stages_seconds"]["operation"] = time.perf_counter() - stage
-                record["operation"] = evidence
+                record["operation"] = _redact(evidence)
                 record["result_model_sha256"] = model_state_hash(model)
                 stage = time.perf_counter()
                 measurement = measure_artifact(model, self.bundle.validation.x[:self.protocol.batch_size], path / "model",
@@ -835,8 +844,10 @@ class ExperimentRunner:
     def _artifact_quality(self, artifact, split, output_path):
         loaded = load_artifact(artifact)
         with torch.inference_mode():
-            values = [_call_loaded(loaded, artifact, split.x[start:start + self.protocol.batch_size].to(artifact["device"])).detach().cpu()
-                      for start in range(0, len(split.x), self.protocol.batch_size)]
+            values = []
+            for start in range(0, len(split.x), self.protocol.batch_size):
+                batch = split.x[start:start + self.protocol.batch_size].to(artifact["device"], copy=True)
+                values.append(_call_loaded(loaded, artifact, batch).detach().cpu())
         predictions = torch.cat(values)
         quality = _quality(predictions, split, self.bundle.task)
         torch.save({"ids": list(split.ids), "targets": split.y, "predictions": predictions}, output_path)
@@ -877,7 +888,7 @@ class ExperimentRunner:
             raise ProtocolError("Duplicate candidate configurations")
         try:
             self._prepare()
-            self.manifest["candidate_plan"] = [candidate.to_dict() for candidate in candidates]
+            self.manifest["candidate_plan"] = [_redact(candidate.to_dict()) for candidate in candidates]
             for candidate in candidates:
                 if candidate.method != "baseline":
                     self._evaluate(candidate)
@@ -897,7 +908,7 @@ class ExperimentRunner:
             self._prepare()
             result = run_search(tuple(space), config, self._evaluate, self.baseline_record, self.protocol,
                                 start_time=self.started, event=self._event)
-            self.manifest["search"] = result
+            self.manifest["search"] = _redact(result)
             return self._finalize()
         except KeyboardInterrupt:
             self.manifest["status"] = "interrupted"
@@ -923,9 +934,9 @@ class ExperimentRunner:
             info = manifest["data"]["roles"][role]
             arguments = (tuple(info["ids"]), tuple(info["unit_ids"]), tuple(tuple(pair) for pair in info["intervals"]))
             if "files" in data[role]:
-                files = data[role]["files"]
-                splits[role] = TensorSplit.from_npy(files["x"]["path"], files["y"]["path"], *arguments,
-                                                  expected_hashes=(files["x"]["sha256"], files["y"]["sha256"]))
+                axes = data[role]["files"]
+                splits[role] = TensorSplit.from_npy(axes["x"]["path"], axes["y"]["path"], *arguments,
+                                                  expected_hashes=(axes["x"]["sha256"], axes["y"]["sha256"]))
             else:
                 splits[role] = TensorSplit(data[role]["x"], data[role]["y"], *arguments)
         bundle = ExperimentBundle(**splits, task=manifest["data"]["task"], original_model=model,
