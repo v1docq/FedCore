@@ -1,6 +1,7 @@
 """Independent numerical and lifecycle oracles for bounded Dobi-SVD."""
 from copy import deepcopy
 from dataclasses import asdict
+import hashlib
 import io
 import json
 
@@ -16,6 +17,7 @@ from fedcore.algorithm.low_rank.dobi_profiles import (
 )
 from fedcore.algorithm.low_rank.learned_layers import ZeroLinear
 from fedcore.algorithm.low_rank.method_errors import MethodSpecError
+from fedcore.algorithm.low_rank.method_specs import parse_method
 from fedcore.algorithm.low_rank.structured_layers import FactorizedLinear
 
 
@@ -44,14 +46,14 @@ def _reference(a, k, beta):
 
 
 @pytest.mark.parametrize("options", [
-    {"updates": 0}, {"updates": True}, {"seed": -1}, {"target_fraction": 1.1},
+    {"beta": 10**400}, {"updates": 0}, {"updates": True}, {"seed": -1}, {"target_fraction": 1.1},
     {"initial_fraction": float("nan")}, {"beta": 0}, {"budget_weight": -1},
     {"spectrum_policy": "silently_epsilon"}, {"remapping": "float16"},
     {"max_activation_rows": 0}, {"reduction": "none"}, {"export_rounding": "truncate"},
 ])
 def test_pure_spec_rejects_ambiguous_or_invalid_options(options):
     with pytest.raises(MethodSpecError):
-        DobiSVD(**options)
+        parse_method("dobi_svd", options)
 
 
 def test_pure_spec_is_json_safe():
@@ -299,3 +301,14 @@ def test_reused_layer_and_aliases_are_explicitly_refused():
     objective = prepare_dobi(Reused(), ["linear"], DobiSVD())
     with objective, pytest.raises(NumericalDomainViolation, match="exactly once"):
         objective(objective.model, _rows(), _rows())
+
+
+def test_dobi_export_records_original_batches_with_inplace_prefix():
+    model = nn.Sequential(nn.LeakyReLU(.5, inplace=True), _linear())
+    objective = prepare_dobi(model, ["1"], DobiSVD(initial_fraction=.5))
+    data = _rows()
+    original = data.clone()
+    record = objective.finalize(model, data, 3)
+    assert record["calibration_batch_sha256"] == [
+        hashlib.sha256(batch.numpy().tobytes()).hexdigest() for batch in original.split(3)]
+    torch.testing.assert_close(data, original, rtol=0, atol=0)
