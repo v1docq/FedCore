@@ -98,7 +98,6 @@ def _source_contract(source):
     for _, value in (*parameters, *source.named_buffers()):
         if value.device.type != "cpu" or (value.is_floating_point() and value.dtype != first.dtype) or not bool(torch.isfinite(value).all()):
             raise MethodSpecError("LightFormer source tensors must be finite, uniform CPU float32/float64")
-    source.validate_checkpoint_state(source.state_dict())
     return first
 
 
@@ -120,7 +119,10 @@ def _resources(architecture, spec, source_elements, source_enc_depth, source_dec
     tensor_bytes = total * size + architecture.max_positions * d * size + metadata_bytes
     svd_estimate = 8 * (14 * max(d * d, d * f) + 2 * max(d, f) * min(d, f) + min(d, f) ** 2 + r * (d + f))
     source_bytes = source_elements * size + architecture.max_positions * d * size + 16 * (source_enc_depth + source_dec_depth)
-    return tensor_bytes, source_bytes + tensor_bytes + svd_estimate
+    # _positions builds a float64 table, angles and sin/cos before casting.
+    n, half = architecture.max_positions, (d + 1) // 2
+    position_workspace = 8 * (n * d + 2 * n * half + n + half)
+    return tensor_bytes, source_bytes + tensor_bytes + max(svd_estimate, position_workspace)
 
 
 def plan_lightformer(source, spec):
@@ -160,6 +162,7 @@ def plan_lightformer(source, spec):
         len(source.encoder_layers), len(source.decoder_layers), str(first.dtype))
     if estimated_peak > spec.max_peak_bytes:
         raise MethodSpecError("LightFormer tensor/SVD planning estimate exceeds max_peak_bytes before allocation")
+    source.validate_checkpoint_state(source.state_dict())
     return LightFormerPlan(architecture, spec, _fingerprint(source), source_elements, total, fixed,
                            len(source.encoder_layers), len(source.decoder_layers), str(first.dtype),
                            tensor_bytes, estimated_peak)
@@ -269,7 +272,7 @@ def transfer_lightformer(source, spec, *, plan=None):
         "unique_parameters": plan.target_parameter_elements, "source_unique_parameters": plan.source_parameter_elements,
         "fixed_parameters": plan.fixed_parameter_elements, "parameter_tensor_bytes": parameter_bytes,
         "tensor_bytes": tensor_bytes, "estimated_peak_bytes": plan.estimated_peak_bytes,
-        "peak_estimate_policy": "live_source_target_tensors_and_conservative_svd_workspace_estimate_not_measured_RSS",
+        "peak_estimate_policy": "live_source_target_tensors_and_peak_svd_or_position_workspace_estimate_not_measured_RSS",
         "training_resources": {"trainable_unique_parameters": plan.target_parameter_elements,
             "gradient_bytes_estimate": parameter_bytes, "adam_two_moment_bytes_estimate": 2 * parameter_bytes,
             "optimizer_step_counters_included": False, "activation_bytes": None, "kv_cache_bytes": None,
