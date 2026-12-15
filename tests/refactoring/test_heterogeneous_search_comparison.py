@@ -1,5 +1,6 @@
 from math import inf
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -162,6 +163,14 @@ def test_exact_admission_rechecks_the_charged_journal_receipts_and_front(monkeyp
     table_path = ledger.with_suffix(".json")
     table_path.write_text(json.dumps(dict(payload, evidence_sha256=fingerprint(payload))), encoding="utf-8")
     assert comparison.validate_exact_table(table_path, pilot) is None
+    first = payload["trace"][0]
+    original = artifacts[first["workflow_fingerprint"]]
+    placed = json.loads(Path(original["manifest"]).read_text(encoding="utf-8"))
+    placed["ptq_placement"] = {"policy": {"omit_output_qdq": ["layer1.0.conv1"]}}
+    altered = tmp_path / "altered-placement.json"
+    local.publish(altered, placed)
+    with pytest.raises(ValueError, match="representation differs"):
+        comparison._verify_deployed_recipe(altered, local.sha(altered), first["workflow_fingerprint"], first["genotype"])
     valid_journal = ledger.read_text(encoding="utf-8")
     tampered = [json.loads(line) for line in valid_journal.splitlines()]
     for key in ("genotype", "canonical_attempt_key"):

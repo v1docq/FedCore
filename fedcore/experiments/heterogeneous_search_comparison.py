@@ -8,7 +8,7 @@ import math
 from pathlib import Path
 import time
 
-from fedcore.algorithm.heterogeneous.contracts import fingerprint
+from fedcore.algorithm.heterogeneous.contracts import PTQPlacement, fingerprint
 from fedcore.algorithm.heterogeneous.cv import (
     HeterogeneousGene, HeterogeneousGenotype, compile_genotype, genotype_payload, validate_space,
 )
@@ -224,6 +224,7 @@ def _verify_deployed_recipe(path, manifest_sha, workflow, genotype):
     if len(genes) != len(recipes) or set(recipes) != set(BLOCK_PATHS):
         raise ValueError("The deployed recipe must cover the fixed CV regions exactly")
     expected_widths, expected_ranks, expected_quantized = [], [], set()
+    expected_placement = []
     for region, width in zip(BLOCK_PATHS, BLOCK_OUTPUTS):
         recipe = recipes[region]
         keep, rank, ptq = (recipe[key] for key in ("keep_channels", "rank", "ptq"))
@@ -236,11 +237,19 @@ def _verify_deployed_recipe(path, manifest_sha, workflow, genotype):
             expected_quantized.add(region + ".conv1")
             suffixes = (".conv2.0", ".conv2.1") if rank is not None else (".conv2",)
             expected_quantized.update(region + suffix for suffix in suffixes)
+        if "ptq_placement" in recipe:
+            placement = PTQPlacement.from_payload(recipe["ptq_placement"])
+            if not ptq or any(path.rsplit(".", 1)[0] != region for path in placement.omit_output_qdq):
+                raise ValueError("PTQ placement must belong to its quantized region")
+            expected_placement.extend(placement.omit_output_qdq)
     representation = manifest["representation"]
     quantized = manifest["selected_conv_paths"]
+    recorded_placement = manifest.get("ptq_placement", {}).get("policy")
+    expected_policy = {"omit_output_qdq": sorted(expected_placement)} if expected_placement else None
     if (manifest["workflow_fingerprint"] != workflow or representation["version"] != 1
             or representation["block_widths"] != expected_widths or representation["conv2_ranks"] != expected_ranks
             or len(quantized) != len(expected_quantized) or set(quantized) != expected_quantized
+            or recorded_placement != expected_policy
             or set(manifest["selected_conv_nodes"]) != expected_quantized):
         raise ValueError("The deployed representation differs from the recorded recipe")
 
