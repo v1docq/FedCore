@@ -229,6 +229,8 @@ class StatisticsStore:
 
     def put(self, key, snapshot, *, max_peak_bytes=12 * 1024**3):
         """Own an independent copy atomically; caller tensors remain external."""
+        if type(key) is FrozenSpectrumKey:
+            raise ArtifactStoreError("InvalidSnapshot", "key", "Frozen spectra must be computed from the checked source")
         with self._transaction() as transaction:
             transaction.reserve(key, _validate_snapshot(key, snapshot))
             return transaction.put(key, snapshot, max_peak_bytes=max_peak_bytes)

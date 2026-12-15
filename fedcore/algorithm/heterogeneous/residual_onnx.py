@@ -14,7 +14,7 @@ def verify_residual_onnx(graph, representation, selected):
                for weight in graph.graph.initializer):
             raise BackendContractError("ResidualTopology", "Conv2 correction weights require a versioned declaration")
         return
-    from onnx import TensorProto
+    from onnx import TensorProto, helper
 
     if (representation.get("version") != 2 or type(correction) is not list or len(correction) != 2
             or correction[0] not in BLOCK_PATHS or type(correction[1]) is not int or correction[1] < 1):
@@ -70,14 +70,25 @@ def verify_residual_onnx(graph, representation, selected):
         dtype = TensorProto.INT8 if quantized else TensorProto.FLOAT
         if weight is None or tuple(weight.dims) != shape or weight.data_type != dtype:
             reject("Physical residual factor weights must have the declared shape and dtype")
+        attrs = {item.name: helper.get_attribute_value(item) for item in node.attribute}
+        kernel = shape[-2:]
+        pads = [1, 1, 1, 1] if kernel == (3, 3) else [0, 0, 0, 0]
+        if (attrs.get("kernel_shape", list(kernel)) != list(kernel)
+                or attrs.get("strides", [1, 1]) != [1, 1] or attrs.get("dilations", [1, 1]) != [1, 1]
+                or attrs.get("pads", [0, 0, 0, 0]) != pads or attrs.get("group", 1) != 1
+                or attrs.get("auto_pad", b"NOTSET") != b"NOTSET"):
+            reject("Residual factor convolution has different spatial coordinates")
         return node
 
     prefix = region + ".conv2."
+    if any(path.startswith(prefix + "correction.") for path in selected):
+        reject("Conv2 correction factors must stay in the FP32 branch")
     inputs, outputs = [], []
     for branch, rank in (("base", base_rank), ("correction", correction_rank)):
         first = conv(prefix + branch + ".0", (rank, width, 3, 3))
         second = conv(prefix + branch + ".1", (width, rank, 1, 1))
-        if upstream(second.input[0]) != first.output[0]:
+        factor_input = upstream(second.input[0]) if branch == "base" else second.input[0]
+        if factor_input != first.output[0]:
             reject("Both branches must execute their two factors in series")
         inputs.append(first.input[0])
         outputs.append(second.output[0])
@@ -95,6 +106,7 @@ def verify_residual_onnx(graph, representation, selected):
             reject("The block projection must consume the original block input")
         skip = downsample.output[0]
     sums = [node for node in nodes if node.op_type == "Add" and len(node.input) == 2
+            and outputs[1] in node.input
             and {upstream(value) for value in node.input} == set(outputs)]
     if len(sums) != 1:
         reject("The two factor outputs must feed an explicit FP32 Add")

@@ -94,6 +94,21 @@ def test_onnx_correction_round_trip_proves_fan_out_and_float_add(inputs, tmp_pat
     legacy["version"] = 1
     with pytest.raises(BackendContractError, match="versioned declaration"):
         verify_residual_onnx(graph, legacy, artifact.evidence["selected_conv_nodes"])
+    shifted = copy.deepcopy(graph)
+    first = next(node for node in shifted.graph.node if region + ".conv2.correction.0.weight" in node.input)
+    next(attr for attr in first.attribute if attr.name == "pads").ints[:] = (0, 1, 2, 1)
+    with pytest.raises(BackendContractError, match="spatial coordinates"):
+        verify_residual_onnx(shifted, artifact.evidence["representation"], artifact.evidence["selected_conv_nodes"])
+    quantized = copy.deepcopy(graph)
+    second = next(node for node in quantized.graph.node if region + ".conv2.correction.1.weight" in node.input)
+    original = second.input[0]
+    second.input[0] = "test_correction_dequantized"
+    quantized.graph.node.extend([
+        onnx.helper.make_node("QuantizeLinear", [original, "test_scale"], ["test_correction_quantized"]),
+        onnx.helper.make_node("DequantizeLinear", ["test_correction_quantized", "test_scale"], [second.input[0]]),
+    ])
+    with pytest.raises(BackendContractError, match="two factors in series"):
+        verify_residual_onnx(quantized, artifact.evidence["representation"], artifact.evidence["selected_conv_nodes"])
     mutated = copy.deepcopy(graph)
     additive = next(node for node in mutated.graph.node if node.op_type == "Add" and "/conv2/" in node.name)
     additive.input[1] = additive.input[0]
@@ -123,6 +138,13 @@ def test_frozen_spectrum_reused_across_ranks_with_exact_cold_parity(inputs, monk
     cached = execute_float_workflow(model, calibration, second, frozen_statistics=store)
     cold = execute_float_workflow(model, calibration, second)
     assert len(calls) == 1 and len(store.refs) == 1
+    ref, = store.refs
+    extracted = store.read(ref, expected=ref.provenance)
+    extracted.tensors[0].zero_()
+    foreign = StatisticsStore(2**20)
+    with pytest.raises(ArtifactStoreError, match="computed from the checked source"):
+        foreign.put(ref.provenance, extracted)
+    assert foreign.refs == () and foreign.used_bytes == 0
     with torch.no_grad():
         torch.testing.assert_close(cached.model(calibration), cold.model(calibration), rtol=0, atol=0)
     assert cached.evidence == cold.evidence
@@ -168,8 +190,11 @@ def test_frozen_spectrum_cannot_be_relabelled_in_equal_size_coordinates():
     other = replace(first, coordinates=(2, 3))
     tensors = tuple(torch.ones(shape, dtype=torch.float64) for shape in first.shapes)
     store = StatisticsStore(2**20)
-    ref = store.put(first, StatisticsSnapshot(tensors, (first.passport,), first.statistic))
+    with store._transaction() as tx:
+        tx.reserve(first, sum(value.numel() * value.element_size() for value in tensors))
+        ref = tx.put(first, StatisticsSnapshot(tensors, (first.passport,), first.statistic))
     snapshot = store.read(ref, expected=first)
     with pytest.raises(ArtifactStoreError, match="exact passport"):
-        store.put(other, snapshot)
+        with store._transaction() as tx:
+            tx.put(other, snapshot)
     assert store.refs == (ref,)
