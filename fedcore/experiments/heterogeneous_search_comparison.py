@@ -364,7 +364,9 @@ def _comparison_pairs(comparison, searches):
                 a, b = (arm["progress"]["curve"][matched - 1] for arm in (lhs, rhs))
                 row.update(status="complete_pair", attempt_comparison="complete", attempts=matched,
                            hypervolume_difference_at_attempts=a["hypervolume"] - b["hypervolume"])
-            if statuses <= {"complete", "exhaustive", "time_limited"}:
+            if lhs.get("resumed_timing") or rhs.get("resumed_timing"):
+                row["time_comparison"] = "not_comparable_resumed_arm"
+            elif statuses <= {"complete", "exhaustive", "time_limited"}:
                 final_a, final_b = (arm["progress"]["at_deadline"] for arm in (lhs, rhs))
                 row.update(time_comparison="complete",
                            hypervolume_difference_at_deadline=final_a["hypervolume"] - final_b["hypervolume"],
@@ -580,6 +582,9 @@ def run_local_comparison(cv, output, pilot_path, deadline, comparison, *, paid_a
                                        for phase in ("parent_selection", "survivor_selection", "candidate_evaluation")})
             if h2:
                 row["mutation_phases"] = phases_h2
+            if resume_arm:
+                row["resumed_timing"] = dict(archived_seconds=replay.supervisor["elapsed"],
+                                              continuation_seconds=time.perf_counter() - started)
             if status in ("complete", "exhaustive", "time_limited"):
                 candidates, by_identity = [], {}
                 for event in result["trace"]:

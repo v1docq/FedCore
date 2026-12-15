@@ -405,9 +405,9 @@ def worker(args):
             validate_exact_table(plan["exact_table"], plan["pilot"])
             budget = {"paid_attempts": plan["paid_attempts_per_arm"]} if "retry_plan" in plan else {}
             if "resume_source_plan" in plan:
-                from fedcore.experiments.heterogeneous_h2_resume import H2Replay
+                from fedcore.experiments.heterogeneous_h2_resume import verified_h2_replay
 
-                budget["replay"] = H2Replay(Path(plan["resume_source_plan"]).parent)
+                budget["replay"] = verified_h2_replay(plan)
             result = run_local_comparison(cv, out, plan["pilot"], args.deadline, Comparison(stage), **budget)
     else:
         result = run_searches(cv, out, plan["pilot"], args.deadline)

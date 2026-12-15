@@ -123,6 +123,21 @@ class H2Replay:
                     settled=COMPLETE, previously_paid=ARM_PAID, workflow=self.pending)
 
 
+def verified_h2_replay(plan):
+    from hashlib import sha256
+
+    raw = Path(plan["resume_proof"]).read_bytes()
+    if sha256(raw).hexdigest() != plan["inputs"]["resume_proof"]:
+        raise ValueError("The H2 resume proof changed before the worker opened the archive")
+    proof = json.loads(raw)
+    if proof["source_files"] != plan["source_files"]:
+        raise ValueError("The H2 resume proof was produced by different source files")
+    replay = H2Replay(Path(plan["resume_source_plan"]).parent)
+    if proof["archive"] != replay.archive_identity():
+        raise ValueError("The H2 resume archive changed after its verified prefix")
+    return replay
+
+
 def verify_h2_replay(archive, deadline):
     from .heterogeneous_local import LocalCV
     from .heterogeneous_search_comparison import Comparison, OBJECTIVES, POPULATION, _search_config

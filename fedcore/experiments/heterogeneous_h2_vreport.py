@@ -66,11 +66,20 @@ def _canonical_packages(slots, archive, pilot_root, deadline):
     return packages, aliases
 
 
+_RESUME_INPUTS = ("resume_source_plan", "resume_supervisor", "resume_journal", "resume_marker", "resume_proof")
+
+
 def _verify_resume_payments(work, result, launch):
     from .heterogeneous_h2_resume import ARM, ARM_PAID, COMPLETE, LIMIT
 
-    keys = ("resume_source_plan", "resume_supervisor", "resume_journal", "resume_marker", "resume_proof")
-    if any(sha(Path(launch[key])) != launch["inputs"][key] for key in keys):
+    inputs = launch.get("inputs", {})
+    if not ("resume" in result or "previously_charged_in_resumed_arm" in launch
+            or any(key in launch or key in inputs for key in _RESUME_INPUTS)):
+        return
+    if (type(result.get("resume")) is not dict or "previously_charged_in_resumed_arm" not in launch
+            or any(key not in launch or key not in inputs for key in _RESUME_INPUTS)):
+        raise ValueError("Incomplete H2 resume evidence before Vreport")
+    if any(sha(Path(launch[key])) != inputs[key] for key in _RESUME_INPUTS):
         raise ValueError("An archived H2 resume source changed before Vreport")
     proof = _read(Path(launch["resume_proof"]))["archive"]
     journal = work / ARM / "search.jsonl"
@@ -104,8 +113,7 @@ def evaluate_h2_report(archive, archive_sha256, data_root, output, deadline):
             prior and (launch["paid_attempts_per_arm"] != paid_attempts or any(
                 sha(Path(launch[key])) != launch["inputs"][key] for key in ("retry_plan", "retry_supervisor", "retry_journal")))):
         raise ValueError("H2 archive does not match an authorized paid budget")
-    if "resume_proof" in launch:
-        _verify_resume_payments(work, result, launch)
+    _verify_resume_payments(work, result, launch)
     if (plan["comparison"] != "pareto_search_h2" or launch["stage"] != plan["comparison"]
             or plan["fitness_context"] != vsearch or plan["report_stage"] != "separate_cpu"
             or plan["population"] != POPULATION
