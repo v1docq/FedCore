@@ -74,6 +74,10 @@ def _fingerprint(model, calibration, graph_version):
                   if not name.startswith('_') and name != 'training'}
         config = {name: value for name, value in config.items() if value is not NotImplemented}
         state.update(json.dumps(config, sort_keys=True, allow_nan=False).encode())
+        for name, buffer in module._buffers.items():
+            if name in module._non_persistent_buffers_set and buffer is not None:
+                state.update(json.dumps(['nonpersistent_buffer', path, name]).encode())
+                _hash_tensor(state, buffer)
     topology = inspect_topology(model)
     state.update(str((topology.module_aliases, topology.parameter_aliases)).encode())
     for name, value in model.state_dict().items():
@@ -93,6 +97,14 @@ def _storage_records(model):
             records.append(StorageCost(path, parameter.numel(), parameter.element_size(), 'parameter'))
             seen.add(id(parameter))
     return tuple(records)
+
+
+def _model_tensor_bytes(model):
+    storages = {}
+    for tensor in (*model.parameters(), *model.buffers()):
+        storage = tensor.untyped_storage()
+        storages[storage._cdata] = storage.nbytes()
+    return sum(storages.values())
 
 
 def _finite_observations(value):
@@ -125,7 +137,13 @@ def _patch_rows(layer, value, workspace):
     if isinstance(layer, nn.Linear):
         if value.shape[-1] != layer.in_features:
             raise WeightedProfileError('Linear observation width does not match the operator')
-        yield (value.reshape(-1, layer.in_features),)
+        try:
+            rows = value.view(-1, layer.in_features)
+        except RuntimeError as err:
+            if value.numel() * value.element_size() > workspace:
+                raise WeightedProfileError('ResourceLimitExceeded: Linear observation copy exceeds workspace') from err
+            rows = value.reshape(-1, layer.in_features)
+        yield (rows,)
         return
     dimensions = 1 if isinstance(layer, nn.Conv1d) else 2
     if value.ndim != dimensions + 2:
@@ -228,17 +246,17 @@ def transform_weighted(model, calibration, *, rank=None, rank_ratio=None,
         raise WeightedProfileError('Batch size and resource limits must be positive integers')
     if max_peak_bytes > 12 * 1024**3 or max_workspace_bytes > max_peak_bytes:
         raise WeightedProfileError('Weighted profile permits at most 12 GiB of declared buffers')
-    if calibration[0].numel() * calibration.element_size() > max_workspace_bytes:
-        raise WeightedProfileError('ResourceLimitExceeded: one calibration sample exceeds workspace')
+    calibration_batch_bytes = min(len(calibration), batch_size) * calibration[0].numel() * calibration.element_size()
+    if calibration_batch_bytes > max_workspace_bytes:
+        raise WeightedProfileError('ResourceLimitExceeded: calibration batch copy exceeds workspace')
     if not isinstance(graph_version, str) or not graph_version:
         raise WeightedProfileError('Explicit graph version is required')
     plan = plan_weighted(model, rank=rank, rank_ratio=rank_ratio, parameter_fraction=parameter_fraction,
         target_paths=target_paths, policy=policy, representation=representation, max_peak_bytes=max_peak_bytes)
     request = plan.request
     descriptors = tuple(step.operator for step in plan.steps)
-    topology = inspect_topology(model)
     # Refuse Gram/SVD/copy lower bounds before deepcopy or registering hooks.
-    model_bytes = topology.unique_storage_bytes + sum(b.numel() * b.element_size() for b in model.buffers())
+    model_bytes = _model_tensor_bytes(model)
     input_bytes = calibration.numel() * calibration.element_size()
     # Account for the already loaded runtime, separately from model buffers.
     # This snapshot is a conservative planning floor, not a measured peak.
@@ -249,7 +267,8 @@ def transform_weighted(model, calibration, *, rank=None, rank_ratio=None,
         out = descriptor.shape[0] // descriptor.groups
         width = math.prod(descriptor.shape[1:])
         preflight = plan_statistics_memory(width, 1, groups=descriptor.groups, operator_rows=out,
-            model_bytes=2 * model_bytes + input_bytes, runtime_overhead_bytes=overhead,
+            model_bytes=2 * model_bytes + input_bytes, forward_bytes=calibration_batch_bytes,
+            runtime_overhead_bytes=overhead,
             max_peak_bytes=max_peak_bytes)
         if isinstance(preflight, ResourceLimitExceeded):
             raise WeightedProfileError(f'ResourceLimitExceeded: requires {preflight.required_bytes} bytes')
@@ -295,13 +314,13 @@ def transform_weighted(model, calibration, *, rank=None, rank_ratio=None,
                 rows_per_chunk = max(1, min(1024, max_workspace_bytes // max(1, 4 * width * descriptor.groups * 8)))
                 memory = plan_statistics_memory(width, rows_per_chunk, groups=descriptor.groups, operator_rows=out,
                     model_bytes=2 * model_bytes + input_bytes, replacement_bytes=prepared_bytes,
-                    forward_bytes=2 * value.numel() * value.element_size() + patch_reserve,
+                    forward_bytes=calibration_batch_bytes + 2 * value.numel() * value.element_size() + patch_reserve,
                     runtime_overhead_bytes=overhead, max_peak_bytes=max_peak_bytes)
                 if isinstance(memory, ResourceLimitExceeded):
                     raise WeightedProfileError(f'ResourceLimitExceeded: requires {memory.required_bytes} bytes')
                 layer_peak = max(layer_peak, memory.peak_bytes)
                 max_estimate = max(max_estimate, memory.peak_bytes)
-                for grouped in _patch_rows(layer, value, max_workspace_bytes):
+                for grouped in _patch_rows(layer, value, max_workspace_bytes - batch.numel() * batch.element_size()):
                     for group, rows in enumerate(grouped):
                         for chunk in rows.split(rows_per_chunk):
                             states[group] = update_second_moment(states[group], chunk)
@@ -309,7 +328,7 @@ def transform_weighted(model, calibration, *, rank=None, rank_ratio=None,
             handle = layer.register_forward_pre_hook(capture)
             try:
                 for batch in calibration.split(batch_size):
-                    work(batch)
+                    work(batch.clone())
                     forwards += 1
             finally:
                 handle.remove()
@@ -367,8 +386,8 @@ def transform_weighted(model, calibration, *, rank=None, rank_ratio=None,
         'policy': asdict(policy), 'checkpoint_id': checkpoint_id, 'data_id': data_id,
         'graph_version': graph_version, 'layers': evidence, 'calibration_forward_calls': forwards,
         'parameters_before': exact_unique_cost(before_records), 'parameters_after': exact_unique_cost(after_records),
-        'tensor_bytes_before': exact_unique_cost(before_records, unit='bytes'),
-        'tensor_bytes_after': exact_unique_cost(after_records, unit='bytes'), 'timings': timings,
+        'tensor_bytes_before': model_bytes,
+        'tensor_bytes_after': _model_tensor_bytes(result), 'timings': timings,
         'resources': {'estimated_peak_bytes': max_estimate, 'limit_bytes': max_peak_bytes,
             'process_rss_before_bytes': rss_before, 'runtime_reserve_bytes': 64 * 1024**2,
             'workspace_bytes': max_workspace_bytes,

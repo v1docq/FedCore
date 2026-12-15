@@ -83,10 +83,11 @@ including every input-nullspace direction.
     # Frobenius error in thin coordinates: Qz rz A^T versus X R^T L^T.
     # No [output,input] product is needed, nor a dense output observation matrix.
     new_observed = x @ r.double().T
-    old_norm = (ra @ rz.T).square().sum()
-    new_norm = torch.trace((new_observed.T @ new_observed) @ (l.double().T @ l.double()))
-    cross = torch.trace((a.T @ l.double()) @ (new_observed.T @ z))
-    error = _finite((old_norm + new_norm - 2 * cross).clamp_min(0), "product residual")
+    # Compute the difference before squaring. Orthogonal factors preserve
+    # the Frobenius norm of [A, -L] @ [Z, new_observed].T.
+    left_r = torch.linalg.qr(torch.cat((a, -l.double()), dim=1), mode="r").R
+    right_r = torch.linalg.qr(torch.cat((z, new_observed), dim=1), mode="r").R
+    error = _finite((left_r @ right_r.T).square().sum(), "product residual")
     return FactorPair(l, r, {"objective": "weighted_value_output_product", "weighted_error_squared": float(error),
         "spectral_tail_squared": float(s[actual:].square().sum()), "product_materialized": False,
         "core_shape": list(core.shape), "nullspace_policy": "support_only", "requested_rank": rank})

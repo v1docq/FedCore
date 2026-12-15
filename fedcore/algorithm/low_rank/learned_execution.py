@@ -8,6 +8,7 @@ from copy import deepcopy
 from dataclasses import replace
 import json
 import os
+import re
 import time
 
 import torch
@@ -65,7 +66,34 @@ class _TrainingBoundary:
     def __init__(self, objective, updates):
         self.objective,self.updates = objective,updates
         self.calls,self.steps,self.active = 0,0,False
-        self.pending = None
+        self.pending = self.loss = None
+        self.declared_data = None
+        self.sample_shapes = None
+        self.largest_batch = 0
+
+    def declare_training_data(self, manifest):
+        """Keep the original split independent of the executor's returned report."""
+        if self.calls or self.declared_data is not None:
+            raise LearnedProfileError('Declare training_data once before the first objective call')
+        self.declared_data = deepcopy(manifest)
+
+    def verify_training_data(self, manifest):
+        if not isinstance(manifest, dict) or manifest.get('role', 'train') != 'train':
+            raise LearnedProfileError('A train split manifest is required in training_data')
+        ids = manifest.get('ids')
+        if (not isinstance(ids, list) or len(ids) < self.largest_batch
+                or any(not isinstance(item, str) or not item for item in ids)
+                or len(set(ids)) != len(ids)):
+            raise LearnedProfileError('training_data requires unique sample IDs covering the observed batches')
+        for axis, sample_shape in zip(('x', 'y'), self.sample_shapes):
+            shape = manifest.get(axis + '_shape')
+            digest = manifest.get(axis + '_sha256')
+            if (not isinstance(shape, list) or any(type(n) is not int for n in shape)
+                    or shape != [len(ids), *sample_shape]
+                    or not isinstance(digest, str) or not re.fullmatch('[a-f0-9]{64}', digest)):
+                raise LearnedProfileError(f'training_data requires a compatible {axis} shape and SHA-256')
+        if self.declared_data is not None and manifest != self.declared_data:
+            raise LearnedProfileError('Reported training_data differs from the declared training split')
 
     @property
     def evidence(self):
@@ -81,12 +109,23 @@ class _TrainingBoundary:
 
     def __exit__(self,*exc):
         self.active = False
+        self.loss = None
         return self.objective.__exit__(*exc)
 
     def __call__(self,model,inputs,labels):
         if not self.active or self.calls >= self.updates or self.calls != self.steps or self.pending is not None:
             raise LearnedProfileError('Training objective exceeds its explicit active update budget')
+        if (not all(isinstance(t, torch.Tensor) and t.ndim for t in (inputs, labels))
+                or not len(inputs) or len(inputs) != len(labels)):
+            raise LearnedProfileError('training_data requires nonempty aligned input and label batches')
+        shapes = (inputs.shape[1:], labels.shape[1:])
+        if self.sample_shapes is not None and shapes != self.sample_shapes:
+            raise LearnedProfileError('Batch shapes must agree with one training_data manifest')
+        self.sample_shapes = shapes
+        self.largest_batch = max(self.largest_batch, len(inputs))
         loss = self.objective(model,inputs,labels)
+        loss.retain_grad()
+        self.loss = loss
         self.calls += 1
         return loss
 
@@ -95,6 +134,8 @@ class _TrainingBoundary:
             raise LearnedProfileError('Backward/optimizer transition order is invalid')
         if type(optimizer) not in (torch.optim.Adam,torch.optim.AdamW):
             raise LearnedProfileError('Structure training requires its live Adam optimizer')
+        if self.loss is None or self.loss.grad is None:
+            raise LearnedProfileError('Each update requires backward on the current objective loss')
         parameters = [p for group in optimizer.param_groups for p in group['params']]
         if ({id(p) for p in parameters} != {id(p) for p in model.parameters() if p.requires_grad}
                 or len(parameters) != len({id(p) for p in parameters})
@@ -116,7 +157,7 @@ class _TrainingBoundary:
         if callback is not None:
             callback(model,optimizer)
         self.steps += 1
-        self.pending = None
+        self.pending = self.loss = None
 
     @staticmethod
     def _step(optimizer,parameter):
@@ -187,9 +228,10 @@ def transform_learned(model,calibration,spec,*,rank=None,rank_ratio=None,
     if (not isinstance(training,dict) or training.get('updates',training.get('training_steps')) != spec.updates
             or boundary.calls != spec.updates or boundary.steps != spec.updates or boundary.active):
         raise LearnedProfileError('Executor did not complete the exact context-managed structure update budget')
-    json.dumps(training,allow_nan=False)
     if training.get('training_role') != 'train':
         raise LearnedProfileError('Structure optimizer steps require an explicit train data role')
+    boundary.verify_training_data(training.get('training_data'))
+    json.dumps(training,allow_nan=False)
     current = dict(work.named_parameters())
     if any(key not in current or not torch.equal(value,current[key].detach()) for key,value in frozen.items()):
         raise LearnedProfileError('Structure training modified frozen parameters')
