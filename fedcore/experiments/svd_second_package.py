@@ -667,11 +667,12 @@ def monitored_session(output, protocol, job, ledger):
     start = time.perf_counter()
     with (directory / "stdout.log").open("wb") as stdout, (directory / "stderr.log").open("wb") as stderr:
         worker = subprocess.Popen(command, stdout=stdout, stderr=stderr, env=env)
-        attempt.update(status="worker_started", worker_pid=worker.pid, command=command)
-        write_atomic_json(output / "ledger.json", ledger)
-        owned = psutil.Process(worker.pid)
-        while worker.poll() is None:
-            try:
+        owned = None
+        try:
+            attempt.update(status="worker_started", worker_pid=worker.pid, command=command)
+            write_atomic_json(output / "ledger.json", ledger)
+            owned = psutil.Process(worker.pid)
+            while worker.poll() is None:
                 tree = [owned, *owned.children(recursive=True)]
                 rss = sum(p.memory_info().rss for p in tree if p.is_running())
                 available = psutil.virtual_memory().available
@@ -696,12 +697,27 @@ def monitored_session(output, protocol, job, ledger):
                 elif time.perf_counter() - start >= compute_remaining:
                     violation = "cumulative2h measured computational budget reached"
                 if violation:
-                    _terminate_owned(owned)
                     break
-            except psutil.NoSuchProcess:
-                break
-            time.sleep(.2)
-        code = worker.wait(timeout=30)
+                time.sleep(.2)
+        except (psutil.Error, OSError, ValueError) as error:
+            if not isinstance(error, psutil.NoSuchProcess) or worker.poll() is None:
+                violation = f"resource observation failed ({type(error).__name__}): {error}"
+        finally:
+            if violation and worker.poll() is None:
+                try:
+                    if owned is not None:
+                        _terminate_owned(owned)
+                except (psutil.Error, OSError) as error:
+                    violation += f"; process-tree cleanup failed ({type(error).__name__}): {error}"
+                finally:
+                    if worker.poll() is None:
+                        worker.kill()
+            try:
+                code = worker.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                violation = violation or "owned worker did not exit after resource observation"
+                worker.kill()
+                code = worker.wait(timeout=30)
     elapsed = time.perf_counter() - start
     ledger["charged_seconds"] += elapsed
     attempt.update(status="worker_exited", elapsed_seconds=elapsed, returncode=code, violation=violation)

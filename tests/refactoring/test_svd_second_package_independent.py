@@ -566,7 +566,9 @@ def test_trusted_archive_cannot_escape_its_owning_directory(tmp_path):
 
 
 @pytest.mark.parametrize("fail_publication", [False, True])
-def test_resource_violation_cannot_succeed_on_zero_exit_and_post_observer_follows_reap(tmp_path, monkeypatch, fail_publication):
+@pytest.mark.parametrize("monitor_fails", [False, True])
+def test_resource_violation_cannot_succeed_on_zero_exit_and_post_observer_follows_reap(
+        tmp_path, monkeypatch, fail_publication, monitor_fails):
     protocol, sessions = _comparison_fixture(tmp_path)
     protocol["admission"]["total_extra_wait_budget_seconds"] = 600.
     job = sessions[0]["job"]
@@ -574,6 +576,12 @@ def test_resource_violation_cannot_succeed_on_zero_exit_and_post_observer_follow
     ledger = {"attempts": [], "charged_seconds": 23., "admission_wait_seconds": 0.,
               "extra_noise_wait_seconds": 0., "new_training_updates": 0}
     events = []
+
+    class ProcessError(Exception):
+        pass
+
+    class AccessDenied(ProcessError):
+        pass
 
     class Process:
         pid = 919
@@ -596,6 +604,8 @@ def test_resource_violation_cannot_succeed_on_zero_exit_and_post_observer_follow
             return self.alive
 
         def memory_info(self):
+            if monitor_fails:
+                raise AccessDenied("memory observation denied")
             return SimpleNamespace(rss=13 * 1024 ** 3)
 
     process = Process()
@@ -623,10 +633,10 @@ def test_resource_violation_cannot_succeed_on_zero_exit_and_post_observer_follow
         assert duration == 2.2 and events[-1] == "reaped"
         events.append("drained")
 
-    class MissingProcess(Exception):
+    class MissingProcess(ProcessError):
         pass
 
-    fake_psutil = SimpleNamespace(Process=lambda _: process, NoSuchProcess=MissingProcess,
+    fake_psutil = SimpleNamespace(Process=lambda _: process, NoSuchProcess=MissingProcess, Error=ProcessError,
         virtual_memory=lambda: SimpleNamespace(available=32 * 1024 ** 3))
     monkeypatch.setitem(sys.modules, "psutil", fake_psutil)
     monkeypatch.setattr(packet, "wait_for_quiet", admit)
@@ -651,7 +661,9 @@ def test_resource_violation_cannot_succeed_on_zero_exit_and_post_observer_follow
     saved = packet.read_json(tmp_path / "ledger.json")
     resources = packet.read_json(tmp_path / "attempt/resources.json")
     assert resources["returncode"] == 0
-    assert resources["violation"] == "owned recursive RSS above12GiB"
+    expected = ("resource observation failed (AccessDenied): memory observation denied"
+                if monitor_fails else "owned recursive RSS above12GiB")
+    assert resources["violation"] == expected
     assert saved["charged_seconds"] == pytest.approx(23. + resources["elapsed_seconds"])
     assert len(saved["attempts"]) == process.waits == 1
     assert saved["attempts"][0]["status"] == "technical_failure"
