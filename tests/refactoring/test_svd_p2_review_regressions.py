@@ -6,7 +6,7 @@ import torch
 from torch import nn
 
 from fedcore.algorithm.low_rank.method_execution import MethodProfileError, transform_method
-from fedcore.algorithm.low_rank.method_specs import AFM, ASVD, EoRA, FWSVD, MixedRank
+from fedcore.algorithm.low_rank.method_specs import AFM, ASVD, DRONE, EoRA, FWSVD, MixedRank, SVDLLMV1
 
 
 def test_author_eora_snapshot_distinguishes_batch_dependent_statistics():
@@ -83,3 +83,26 @@ def test_eora_refuses_base_aliases_that_would_replace_an_unselected_layer():
     base[1] = base[0]
     with pytest.raises(MethodProfileError, match="alias topology"):
         transform_method(reference, torch.ones(8, 4), EoRA(), rank=1, target_paths=("0",), base_model=base)
+
+
+@pytest.mark.parametrize("spec", [DRONE(), SVDLLMV1()])
+def test_sequential_order_probe_preserves_calibration(spec):
+    model = nn.Sequential(nn.LeakyReLU(.5, inplace=True), nn.Linear(4, 4, dtype=torch.float64))
+    rows = torch.tensor([[-2., 1., -4., 3.], [1., -2., 3., -4.]], dtype=torch.float64)
+    original = rows.clone()
+    result = transform_method(model, rows, spec, rank=1, target_paths=("1",), batch_size=1)
+    torch.testing.assert_close(rows, original, rtol=0, atol=0)
+    model[0].inplace = False
+    control = transform_method(model, original, spec, rank=1, target_paths=("1",), batch_size=1)
+    torch.testing.assert_close(result.model(original.clone()), control.model(original))
+
+
+@pytest.mark.parametrize("paths", [("0", "1"), ("1", "0")])
+def test_alias_ranks_must_agree_before_planning(paths):
+    layer = nn.Linear(4, 4)
+    model = nn.Sequential(layer, layer)
+    rows = torch.eye(4)
+    with pytest.raises(MethodProfileError, match="rank.*shared"):
+        transform_method(model, rows, ASVD(), ranks={"0": 1, "1": 2}, target_paths=paths)
+    result = transform_method(model, rows, ASVD(), ranks={"0": 1, "1": 1}, target_paths=paths)
+    assert result.model[0] is result.model[1]

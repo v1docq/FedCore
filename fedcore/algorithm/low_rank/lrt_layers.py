@@ -302,12 +302,20 @@ class LRTTransformer(nn.Module):
                     if type(key) is str and key.startswith(prefix)}
         if set(selected) != set(expected):
             raise LRTProfileError("Checkpoint keys must exactly match the declared LRT architecture")
+        # No LRT weights or buffers are tied. assign=True would install even
+        # distinct views of one storage as a hidden link between projections.
+        storages = set()
         for key, tensor in selected.items():
             reference = expected[key]
             if (not isinstance(tensor, torch.Tensor) or tensor.layout != torch.strided
                     or tensor.device.type != "cpu" or tensor.shape != reference.shape
                     or tensor.dtype != reference.dtype):
                 raise LRTProfileError(f"Checkpoint tensor shape/dtype/device mismatch: {prefix+key}")
+            if tensor.numel():
+                storage = tensor.untyped_storage().data_ptr()
+                if storage in storages:
+                    raise LRTProfileError(f"Undeclared shared storage in LRT checkpoint: {prefix+key}")
+                storages.add(storage)
             if tensor.is_floating_point():
                 _finite(tensor, f"Checkpoint tensor {prefix+key}")
         metadata = torch.tensor(lrt_metadata_values(self.spec, self.factorized), dtype=torch.int64)

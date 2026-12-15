@@ -86,7 +86,7 @@ def test_tensor_hash_preserves_original_bytes_for_noncontiguous_and_scalar_tenso
         assert tensor_hash(value) == digest.hexdigest()
 
 
-def test_file_backed_split_is_independent_and_replays_without_dense_copy(tmp_path):
+def test_file_backed_split_is_independent_and_replays_without_dense_copy(tmp_path, monkeypatch):
     from fedcore.experiments.runner import ExperimentRunner
     source = bundle()
     replacements = {}
@@ -113,6 +113,11 @@ def test_file_backed_split_is_independent_and_replays_without_dense_copy(tmp_pat
     assert replay.bundle.train._backing
     torch.testing.assert_close(replay.bundle.train.x, source.train.x)
     assert replay.bundle.train.ids == source.train.ids
+    monkeypatch.setattr('fedcore.experiments.runner.train_model',
+                        lambda *args, **kwargs: pytest.fail('Replay retrained the baseline'))
+    restored = replay.run(())['baseline_training']
+    assert restored['reused']
+    assert restored['state_sha256'] == result['baseline_training']['state_sha256']
     assert result['data']['roles']['train']['storage']['kind'] == 'npy_copy_on_write'
     # Windows disallows truncating an actively mapped file; an in-place edit is
     # also the integrity threat that the replay hash must detect.
