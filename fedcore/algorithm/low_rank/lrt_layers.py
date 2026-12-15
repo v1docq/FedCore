@@ -329,6 +329,8 @@ class LRTTransformer(nn.Module):
             raise LRTProfileError("Invalid live LRT architecture metadata")
         if (set(self._modules) != {"embedding", "blocks", "output"}
                 or set(self._buffers) != {"position_encoding", "_architecture_metadata"}
+                or self._non_persistent_buffers_set
+                or any(child._buffers for child in self.modules() if child is not self)
                 or self._parameters or type(self.embedding) is not nn.Embedding
                 or type(self.blocks) is not nn.ModuleList or len(self.blocks) != spec.num_layers
                 or self.embedding.num_embeddings != spec.vocab_size or self.embedding.embedding_dim != spec.d_model

@@ -443,12 +443,21 @@ def test_checkpoint_semantic_validation_rejects_undeclared_live_kv_retie():
         restored.validate_checkpoint_state(state)
 
 
-@pytest.mark.parametrize("alias_kind", ["parameters", "buffers"])
+@pytest.mark.parametrize("alias_kind", ["parameters", "buffers", "storage"])
 def test_checkpoint_manager_rejects_injected_alias_metadata(tmp_path, alias_kind):
     from fedcore.tools.registry.checkpoint_manager import CheckpointError, CheckpointManager
     source = _model()
     manager = CheckpointManager(str(tmp_path / "registry"), auto_cleanup=False)
     payload = torch.load(io.BytesIO(manager.serialize_to_bytes(source)), weights_only=True)
+    restored = manager.restore(payload)
+    torch.testing.assert_close(restored(_data()[0]), source(_data()[0]), rtol=0, atol=0)
+    if alias_kind == "storage":
+        state = payload["state_dict"]
+        state["blocks.0.consumer.v_proj.weight"] = state["blocks.0.consumer.k_proj.weight"].view_as(
+            state["blocks.0.consumer.v_proj.weight"])
+        with pytest.raises(CheckpointError, match="Invalid P5 architecture state"):
+            manager.restore(payload)
+        return
     if alias_kind == "parameters":
         paths = ("blocks.0.consumer.k_proj.weight", "blocks.0.consumer.v_proj.weight")
         key = "parameter_aliases"
