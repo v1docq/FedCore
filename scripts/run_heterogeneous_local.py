@@ -254,6 +254,7 @@ def worker(args):
     stage = plan["stage"]
     if stage not in WINDOWS or not 0 < args.deadline <= plan["hard_deadline"]:
         raise ValueError("Worker is outside its original plan")
+    _admission_evidence(stage, plan, plan["uuid"])
     if (str(torch.__version__) != "2.2.0+cu121" or onnx.__version__ != "1.16.2"
             or onnxruntime.__version__ != "1.18.1" or "CPUExecutionProvider" not in onnxruntime.get_available_providers()):
         raise ValueError("Unsupported pinned Torch/ONNX/ORT environment")
@@ -299,9 +300,60 @@ def worker(args):
     publish(out / "result.json", result)
 
 
+def _read_receipt(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _completed_worker(work):
+    receipt = work / "supervisor.json"
+    observed = _read_receipt(receipt)
+    if observed["status"] != "completed" or observed["owned_gone"] is not True or observed["returncode"] != 0:
+        raise ValueError(f"External observer did not accept {work.name}")
+    result = work / "result.json"
+    return _read_receipt(result), (receipt, result)
+
+
+def _admission_evidence(stage, filenames, uuid):
+    if stage == "search":
+        from fedcore.experiments.heterogeneous_local import pilot_gate
+
+        path = Path(filenames["pilot"])
+        pilot = _read_receipt(path)
+        result, files = _completed_worker(path.parent)
+        producer_path = path.parent.parent / "plan.json"
+        producer = _read_receipt(producer_path)
+        if (producer["stage"] not in ("pilot", "q_only") or producer["uuid"].lower() != uuid.lower()
+                or pilot["status"] != "completed" or not pilot_gate(pilot["rows"])["ready_for_search"]
+                or pilot["model_sha"] != MODEL_SHA or any(result.get(key) != value for key, value in pilot.items())):
+            raise ValueError("The local pilot must admit search before the GPU worker is created")
+        return (producer_path, *files)
+    if stage == "gpu_timing":
+        from fedcore.experiments.heterogeneous_local_timing import interval_report
+
+        path = Path(filenames["noise"])
+        noise = _read_receipt(path)
+        if noise["stage"] != "noise":
+            raise ValueError("RTX timing requires the preliminary A/A control stage")
+        files = []
+        rows = []
+        for window in (1, 2):
+            for batch in ((1, 128) if window == 1 else (128, 1)):
+                row, receipts = _completed_worker(path.parent / f"w{window}-b{batch}")
+                metadata = row["metadata"]
+                if (metadata["batch"] != batch or metadata["window"] != window or metadata["stage"] != "noise"
+                        or metadata["model_sha"] != MODEL_SHA or metadata["gpu"]["actual_uuid"].lower() != uuid.lower()
+                        or row["speedups"] is not None):
+                    raise ValueError("The preliminary A/A control session has different provenance")
+                files.extend(receipts)
+                rows.append(row)
+        if noise["sessions"] != rows or noise["by_batch_metric"] != interval_report(rows):
+            raise ValueError("The preliminary A/A summary differs from its accepted sessions")
+        return tuple(files)
+    return ()
+
+
 def launch(args):
     from fedcore.experiments.heterogeneous_device import validate_gpu_uuid
-    from fedcore.experiments.heterogeneous_local import pilot_gate
 
     if sys.platform != "win32":
         raise ValueError("The fixed local profile requires Windows")
@@ -320,17 +372,16 @@ def launch(args):
     deadline = start + WINDOWS[args.stage]
     filenames = {name: str(Path(getattr(args, name)).resolve(strict=True)) if getattr(args, name) else None
                  for name in ("checkpoint", "data_root", "pilot", "search", "noise")}
-    if args.stage == "search":
-        pilot = json.loads(Path(filenames["pilot"]).read_text(encoding="utf-8"))
-        if pilot["status"] != "completed" or not pilot_gate(pilot["rows"])["ready_for_search"]:
-            raise ValueError("The local pilot must admit search before the GPU worker is created")
-    elif args.stage == "q_only":
+    if args.stage == "q_only":
         from fedcore.experiments.heterogeneous_qonly_local import _prior_context
         _prior_context(Path(filenames["pilot"]))
     plan = dict(schema="fedcore-heterogeneous-local-v1", stage=args.stage, uuid=args.uuid,
                 source_revision=subprocess.check_output(("git","rev-parse","HEAD"), cwd=ROOT, text=True).strip(),
                 source_files=_source_files(), hard_deadline=deadline, started_at=start, **filenames)
     plan["inputs"] = {name: sha(plan[name]) for name in ("pilot", "search", "noise") if plan[name]}
+    for index, path in enumerate(_admission_evidence(args.stage, filenames, args.uuid)):
+        name = f"admission_evidence_{index}"
+        plan[name], plan["inputs"][name] = str(path), sha(path)
     if args.resume_pilot_from:
         if args.stage != "pilot":
             raise ValueError("Only the stopped local pilot has a continuation")
