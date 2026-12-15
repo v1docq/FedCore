@@ -151,7 +151,7 @@ def test_low_rank_owner_receives_restored_root(tmp_path):
     torch.testing.assert_close(owner.model_after(x), fitted(x))
 
 
-def test_lora_local_roundtrip_and_explicit_merged_rejection(tmp_path):
+def test_lora_local_roundtrip_before_and_after_merge(tmp_path):
     from fedcore.models.network_modules.layers.lora import apply_lora
     source = apply_lora(nn.Linear(4, 3).double(), rank=2).eval()
     with torch.no_grad():
@@ -161,9 +161,21 @@ def test_lora_local_roundtrip_and_explicit_merged_rejection(tmp_path):
     restored = manager.deserialize_from_bytes(manager.serialize_to_bytes(source))
     torch.testing.assert_close(restored(x), source(x), atol=1e-12, rtol=1e-12)
     restored.merge(); torch.testing.assert_close(restored(x), source(x), atol=1e-12, rtol=1e-12)
-    with pytest.raises(CheckpointError, match='Unmerge'):
-        manager.serialize_to_bytes(restored)
+    replay = manager.deserialize_from_bytes(manager.serialize_to_bytes(restored))
+    assert restored.merged and not replay.merged
+    torch.testing.assert_close(replay(x), source(x), atol=1e-12, rtol=1e-12)
     restored.unmerge(); torch.testing.assert_close(restored(x), source(x), atol=1e-12, rtol=1e-12)
+
+
+def test_merged_inactive_lora_cannot_be_replayed_as_active(tmp_path):
+    from fedcore.models.network_modules.layers.lora import apply_lora
+    layer = apply_lora(nn.Linear(4, 3), rank=2).eval()
+    layer.update_layer("other", r=1)
+    layer.merge(adapter_names=["other"])
+    manager = CheckpointManager(str(tmp_path), auto_cleanup=False)
+    with pytest.raises(CheckpointError, match="Unmerge"):
+        manager.serialize_to_bytes(layer)
+    assert layer.merged
 
 
 def test_corrupt_manager_representation_rejects_without_mutation(tmp_path):

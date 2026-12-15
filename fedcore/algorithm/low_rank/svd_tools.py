@@ -234,6 +234,8 @@ def load_svd_state_dict(model, decomposing_mode, state_dict_path, compose_mode=N
     if len(modes) > 1:
         raise ValueError('Mixed convolution modes require a CheckpointManager architecture descriptor')
     mode = next(iter(modes), decomposing_mode)
+    if decomposing_mode in ('channel', 'spatial') and (mode == 'spatial') != (decomposing_mode == 'spatial'):
+        raise ValueError('Stored convolution factor dimensions conflict with the requested decomposition mode')
     # The checkpoint supplies the factor shapes. Preparing a dense shell must
     # not validate its configured spatial rank against a channel decomposition.
     params = dict(decomposer_params or {})
