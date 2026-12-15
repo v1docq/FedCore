@@ -580,6 +580,7 @@ def transforms_worker(output):
 def recovery_worker(output, name, objective_name):
     output = Path(output)
     protocol = verify_protocol(output)
+    require_completed_attempt(output, "transforms")
     torch.set_num_threads(CPU_THREADS)
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
@@ -741,6 +742,7 @@ def require_completed_attempt(output, job_id):
 def run_timing(output):
     output = Path(output)
     protocol = verify_protocol(output)
+    require_completed_attempt(output, "transforms")
     transforms = _read(output/"transforms.json")
     model_input = output/"model-timing-input.pt"
     data = torch.load(output/"data.pt",map_location="cpu",weights_only=True)
@@ -777,6 +779,7 @@ def run_timing(output):
 
 def run_recovery(output):
     output = Path(output)
+    require_completed_attempt(output, "transforms")
     names = ("conv2_svd","conv2_weighted","conv2_svd_linear16","conv2_weighted_linear16","dense")
     results = []
     for name in names:

@@ -79,6 +79,12 @@ def test_partial_baseline_export_and_duplicate_seed(tmp_path):
     assert rows[1]["tensor_retained_fraction"] == .5
     assert rows[1]["accuracy_delta_pp"] == 0
     assert rows[1]["artifact_retained_fraction"] is None
+    for repeated in (candidate, base):
+        invalid = dict(run, records=[candidate, repeated])
+        (directory / "run.json").write_text(json.dumps(invalid), encoding="utf-8")
+        with pytest.raises(ValueError, match="Duplicate case"):
+            analyze(source, tmp_path / "duplicate-case-output")
+    (directory / "run.json").write_text(json.dumps(run), encoding="utf-8")
     duplicate = source / "copy-seed-41"
     duplicate.mkdir()
     (duplicate / "run.json").write_text(json.dumps(run), encoding="utf-8")
