@@ -335,7 +335,7 @@ def run_worker(plan):
         after = artifact_snapshot(cfg)
         if before != after:
             raise PilotError("Saved rejected artifacts or receipts changed during inference")
-        container._boundary(root, control, plan.started_at, "worker")
+        container._boundary(root, cfg.control_config(), plan.started_at, "worker")
         status = "complete"
     except Exception as error:
         failure = dict(type=type(error).__name__, message=str(error))
