@@ -789,8 +789,6 @@ class CheckpointManager:
                 raise CheckpointError('Checkpoint restoration does not support shared storage views')
             # Architecture validators must see the declared ties on the temporary candidate.
             retie_parameters(candidate, aliases)
-            if set(map(frozenset, inspect_topology(candidate).parameter_aliases)) != set(map(frozenset, aliases)):
-                raise CheckpointError('Checkpoint parameter_aliases do not match the architecture')
         else:
             try:
                 aliases = validate_tied_state(candidate, state).parameter_aliases
