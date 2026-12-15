@@ -8,6 +8,7 @@ from fedot.core.repository.dataset_types import DataTypesEnum
 from torchvision.models.detection.faster_rcnn import FastRCNNPredictor
 
 from fedcore.architecture.computational.devices import default_device
+from fedcore.api.utils.evaluation import predict_module
 from fedcore.data.data import CompressionOutputData, CompressionInputData
 from fedcore.repository.model_repository import (
     PRUNER_MODELS,
@@ -16,9 +17,9 @@ from fedcore.repository.model_repository import (
     LOW_RANK_MODELS,
     DETECTION_MODELS,
     TRAINING_MODELS,
+    LORA_MODELS,
 )
 
-from fedcore.models.network_impl.llm_trainer import LLMTrainer
 from fedcore.models.network_impl.utils.trainer_factory import create_trainer_from_input_data
 
 class FedCoreStrategy(EvaluationStrategy):
@@ -30,15 +31,20 @@ class FedCoreStrategy(EvaluationStrategy):
     ) -> CompressionOutputData:
         output_data = CompressionOutputData(
             features=predict_data.features,
-            # idx=[1, 2],
+            train_dataloader=predict_data.train_dataloader,
             val_dataloader=predict_data.val_dataloader,
             task=predict_data.task,
             num_classes=predict_data.num_classes,
-            # target=predict_data.features.target,
+            model=prediction if isinstance(prediction, torch.nn.Module) else getattr(prediction, 'model', None),
             data_type=DataTypesEnum.image,
             supplementary_data=predict_data.supplementary_data,
         )
-        output_data.predict = prediction
+        output_data.predict = prediction.predict if isinstance(prediction, OutputData) else prediction
+        output_data.target = getattr(prediction, 'target', getattr(predict_data, 'target', None))
+        output_data.idx = getattr(prediction, 'idx', predict_data.idx)
+        output_data.input_dim = getattr(predict_data, 'input_dim', None)
+        output_data.test_dataloader = getattr(predict_data, 'test_dataloader', None)
+        output_data.calibration_dataloader = getattr(predict_data, 'calibration_dataloader', None)
         return output_data
 
     def __init__(
@@ -56,16 +62,22 @@ class FedCoreStrategy(EvaluationStrategy):
     def predict(
         self, trained_operation, predict_data: CompressionInputData, output_mode: str = "default"
     ) -> CompressionOutputData:
-        prediction = trained_operation.predict(predict_data, output_mode)
-        converted = self._convert_to_output(prediction, predict_data)
-        return converted
+        if output_mode in ('raw', 'labels', 'probs'):
+            model = trained_operation.predict_for_fit(predict_data, 'fedcore')
+            prediction = predict_module(model, predict_data, output_mode=output_mode)
+        elif output_mode in ('default', 'model_before', 'model_after', 'original'):
+            return self.predict_for_fit(trained_operation, predict_data, output_mode)
+        else:
+            prediction = trained_operation.predict(predict_data, output_mode)
+        return self._convert_to_output(prediction, predict_data)
 
     def predict_for_fit(
         self, trained_operation, predict_data: CompressionInputData, output_mode: str = "default"
     ) -> CompressionOutputData:
-        prediction = trained_operation.predict_for_fit(predict_data, output_mode)
-        converted = self._convert_to_output(prediction, predict_data)
-        return converted
+        # FEDOT requests default output for parents, including during prediction.
+        mode = 'original' if output_mode in ('original', 'model_before') else 'fedcore'
+        model = trained_operation.predict_for_fit(predict_data, mode)
+        return self._convert_to_output(model, predict_data)
 
 
 class FedcoreTrainingStrategy(FedCoreStrategy):
@@ -102,6 +114,10 @@ class FedcoreTrainingStrategy(FedCoreStrategy):
 
 class FedcoreLowRankStrategy(FedCoreStrategy):
     _operations_by_types = LOW_RANK_MODELS
+
+
+class FedcoreLoraStrategy(FedCoreStrategy):
+    _operations_by_types = LORA_MODELS
 
 
 class FedcorePruningStrategy(FedCoreStrategy):
