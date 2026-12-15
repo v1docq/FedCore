@@ -16,6 +16,7 @@ from fedcore.algorithm.low_rank.dobi_profiles import (
 )
 from fedcore.algorithm.low_rank.learned_layers import ZeroLinear
 from fedcore.algorithm.low_rank.method_errors import MethodSpecError
+from fedcore.algorithm.low_rank.method_specs import parse_method
 from fedcore.algorithm.low_rank.structured_layers import FactorizedLinear
 
 
@@ -44,14 +45,14 @@ def _reference(a, k, beta):
 
 
 @pytest.mark.parametrize("options", [
-    {"updates": 0}, {"updates": True}, {"seed": -1}, {"target_fraction": 1.1},
+    {"beta": 10**400}, {"updates": 0}, {"updates": True}, {"seed": -1}, {"target_fraction": 1.1},
     {"initial_fraction": float("nan")}, {"beta": 0}, {"budget_weight": -1},
     {"spectrum_policy": "silently_epsilon"}, {"remapping": "float16"},
     {"max_activation_rows": 0}, {"reduction": "none"}, {"export_rounding": "truncate"},
 ])
 def test_pure_spec_rejects_ambiguous_or_invalid_options(options):
     with pytest.raises(MethodSpecError):
-        DobiSVD(**options)
+        parse_method("dobi_svd", options)
 
 
 def test_pure_spec_is_json_safe():

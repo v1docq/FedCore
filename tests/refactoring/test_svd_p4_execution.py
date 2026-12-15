@@ -63,6 +63,7 @@ def test_public_training_is_reproducible_private_and_checkpoint_exportable(spec,
         torch.testing.assert_close(value,second.model.state_dict()[name],rtol=0,atol=0)
     for name,value in source[2].state_dict().items():
         assert torch.equal(value,first.model[2].state_dict()[name])
+    assert first.evidence['training']['training_data'] == second.evidence['training']['training_data'] == split.manifest()
     assert first.evidence['training']['training_steps'] == spec.updates
     assert first.evidence['structure_training']['observed_optimizer_steps'] == spec.updates
     assert first.evidence['parameters_after'] == sum(p.numel() for p in first.model.parameters())
@@ -100,6 +101,19 @@ def test_plan_is_read_only_and_fixed_rank_and_unexecuted_training_refuse(spec,mo
     finally:
         handle.remove()
     assert all(torch.equal(value,snapshot[name]) for name,value in source.state_dict().items())
+
+
+@pytest.mark.parametrize('field', ['ids', 'x_sha256', 'y_sha256'])
+def test_report_must_match_declared_training_split(field):
+    source, x, split = case()
+
+    def tamper(model, stage, updates, objective):
+        report = executor(split)(model, stage, updates, objective)
+        report['training_data'][field] = list(reversed(split.ids)) if field == 'ids' else '0' * 64
+        return report
+
+    with pytest.raises(LearnedProfileError, match='training_data'):
+        transform_method(source, x, SPECS[0], target_paths=('0',), recovery_executor=tamper)
 
 
 def test_reported_updates_without_real_training_are_rejected():

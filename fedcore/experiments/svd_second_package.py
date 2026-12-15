@@ -253,6 +253,14 @@ def _artifact_record(path):
     return {"path": str(path), "sha256": measurement.file_hash(path)}
 
 
+def check_script_checkpoint(artifact_path, state):
+    scripted = torch.jit.load(str(artifact_path), map_location="cpu").state_dict()
+    if scripted.keys() != state.keys() or any(
+            scripted[key].dtype != tensor.dtype or not torch.equal(scripted[key], tensor)
+            for key, tensor in state.items()):
+        raise ProtocolError("TorchScript state differs from the declared checkpoint")
+
+
 def recovered_checkpoint(first, name):
     recovery = read_json(Path(first) / "recovery.json")
     curves = [curve for curve in recovery["curves"] if curve["name"] == name and curve["objective"] == "ce"]
@@ -270,6 +278,7 @@ def recovered_checkpoint(first, name):
         raise ProtocolError("Trusted architecture and checkpoint tensors differ")
     if runner.model_state_hash(model) != row["model_hash"]:
         raise ProtocolError("Recovered model state differs")
+    check_script_checkpoint(row["artifact"]["path"], state)
     return model, row
 
 
@@ -323,8 +332,10 @@ def prepare_sources(output, first, historical):
         raise ProtocolError("Expected the historical AFM Linear8 record")
     sources["historical_dense"] = run["baseline"]["export"]["artifact"]
     sources["historical_afm_linear8"] = afm[0]["export"]["artifact"]
-    for key in ("historical_dense", "historical_afm_linear8"):
-        checked_file(sources[key], root=historical)
+    for key, row in (("historical_dense", run["baseline"]), ("historical_afm_linear8", afm[0])):
+        artifact = checked_file(sources[key], root=historical)
+        checkpoint = checked_file(row["checkpoint"], root=historical)
+        check_script_checkpoint(artifact, torch.load(checkpoint, map_location="cpu", weights_only=True))
     from fedcore.algorithm.low_rank.reassembly.decomposed_recreation import to_standard_module
     original = copy.deepcopy(models["dense"].get_submodule("features.2")).eval()
     factor = copy.deepcopy(models["conv2_svd"].get_submodule("features.2")).eval()
@@ -397,7 +408,48 @@ def verify_sources(prepared):
             checked_file(record)
 
 
-def freeze_protocol(output, repeats=100, preflight_seconds=300.):
+PILOT_PREFLIGHT_RESERVE = 300.
+
+
+def pilot_schedule():
+    return [TimingSession(f"pilot-{group}-{device.replace(':', '')}-b{batch}", "pilot",
+                          "control" if group == "dense_dense" else "conv", group, device, batch, 0,
+                          "baseline" if group == "dense_dense" else "original_dense", 0)
+            for device in ("cpu", "cuda:0") for batch in (1, 64)
+            for group in ("dense_dense", "synthetic_256_8_r64")]
+
+
+def require_complete_pilot(pilot):
+    planned = {session.session_id: asdict(session) for session in pilot_schedule()}
+    if not pilot:
+        raise ProtocolError("Freeze requires a completed feasibility pilot")
+    sessions, attempts = pilot["sessions"], pilot["attempts"]
+    observed = [row["job"]["session_id"] for row in sessions]
+    recorded = {row["session_id"]: row for row in attempts}
+    if (len(sessions) != len(planned) or set(observed) != planned.keys()
+            or len(attempts) != len(planned) or recorded.keys() != planned.keys()
+            or any(row["status"] != "succeeded"
+                   or any(row["job"].get(key) != value
+                          for key, value in planned[row["job"]["session_id"]].items())
+                   for row in sessions)
+            or any(row["status"] != "succeeded" or row.get("returncode") != 0
+                   or row.get("violation") is not None for row in attempts)):
+        raise ProtocolError("Freeze requires all eight distinct admitted pilot sessions and their receipts")
+    elapsed = [row["elapsed_seconds"] for row in attempts]
+    charge = pilot["charged_seconds"]
+    if (any(not math.isfinite(value) or value < 0 for value in elapsed)
+            or not math.isclose(sum(elapsed), charge, rel_tol=1e-12, abs_tol=1e-12)):
+        raise ProtocolError("Pilot charge differs from the completed worker receipts")
+
+
+def projected_compute(pilot, repeats, preflight_seconds):
+    projection = pilot["compute_estimates_by_repeats"][str(repeats)]
+    if projection is None or not math.isfinite(projection) or projection < PILOT_PREFLIGHT_RESERVE:
+        raise ProtocolError("Selected repeats have no valid conservative compute estimate")
+    return projection - PILOT_PREFLIGHT_RESERVE + preflight_seconds
+
+
+def freeze_protocol(output, repeats=100, preflight_seconds=PILOT_PREFLIGHT_RESERVE):
     output = Path(output)
     if (output / "protocol.json").exists():
         raise ProtocolError("Never replace the frozen protocol")
@@ -411,13 +463,12 @@ def freeze_protocol(output, repeats=100, preflight_seconds=300.):
         raise ProtocolError("Prepared sources have different source lineage; retain this preparation attempt")
     pilot_path = output / "pilot.json"
     pilot = read_json(pilot_path) if pilot_path.exists() else None
-    if pilot is None or any(row["status"] != "succeeded" for row in pilot["sessions"]):
-        raise ProtocolError("Freeze requires all eight retained feasibility-pilot sessions admitted and completed")
-    projection = pilot["compute_estimates_by_repeats"][str(repeats)]
-    if projection is None or projection > COMPUTE_SECONDS:
+    require_complete_pilot(pilot)
+    projection = projected_compute(pilot, repeats, preflight_seconds)
+    if projection > COMPUTE_SECONDS:
         raise ProtocolError("Selected repeat count does not fit the pilot's conservative2h compute estimate")
-    if pilot and (pilot["source_before"]["sha256"] != current_source["sha256"]
-                  or pilot["source_after"]["sha256"] != current_source["sha256"]):
+    if (pilot["source_before"]["sha256"] != current_source["sha256"]
+            or pilot["source_after"]["sha256"] != current_source["sha256"]):
         raise ProtocolError("Pilot source differs from final frozen source")
     protocol = {"schema": 2, "study": "FedCore second local SVD inference packet 2026-10-14", "seed": SEED,
         "source": current_source, "environment": environment_manifest(),
@@ -653,6 +704,8 @@ def monitored_session(output, protocol, job, ledger):
         code = worker.wait(timeout=30)
     elapsed = time.perf_counter() - start
     ledger["charged_seconds"] += elapsed
+    attempt.update(status="worker_exited", elapsed_seconds=elapsed, returncode=code, violation=violation)
+    write_atomic_json(output / "ledger.json", ledger)
     # The process has EXITED.  Wait out its NVIDIA sampling window before any
     # independent quietness assessment, rather than calling its own work noise.
     time.sleep(protocol["admission"]["drain_seconds"])
@@ -679,10 +732,9 @@ def monitored_session(output, protocol, job, ledger):
         result["status"] = "succeeded" if post["status"] == "admitted" else "invalid_noise"
         result["noise_reasons"] = [] if result["status"] == "succeeded" else post["reasons"]
     result.update(admission=admission, post_exit_observation=post, resources_path=str((directory / "resources.json").resolve()))
-    write_atomic_json(directory / "result.json", result)
-    attempt.update(status=result["status"], elapsed_seconds=elapsed, returncode=code, violation=violation,
-                   resources_path=result["resources_path"])
+    attempt.update(status=result["status"], resources_path=result["resources_path"])
     write_atomic_json(output / "ledger.json", ledger)
+    write_atomic_json(directory / "result.json", result)
     return result
 
 
@@ -703,8 +755,9 @@ def run_stage(output, *, profiler=False):
         job = session_job(protocol, session, directory, profiler=profiler)
         if (directory / "result.json").exists():
             prior = read_json(directory / "result.json")
-            if prior["job"] != job:
-                raise ProtocolError("Resumed session identity differs")
+            receipts = [row for row in ledger["attempts"] if row["session_id"] == job["session_id"]]
+            if prior["job"] != job or len(receipts) != 1 or receipts[0]["status"] != prior["status"]:
+                raise ProtocolError("Resumed session differs from its job or ledger receipt")
             results.append(prior)
             continue
         result = monitored_session(output, protocol, job, ledger)
@@ -740,14 +793,10 @@ def run_pilot(output):
     protocol = {"prepared": prepared, "protocol_sha256": stable_hash({"prepared": prepared, "pilot": "8sessions20calls"}),
                 "timing": {"warmup": 20, "individual_repeats": 20, "throughput_blocks": 1, "calls_per_throughput_block": 20},
                 "admission": dict(asdict(AdmissionPolicy()), total_extra_wait_budget_seconds=600.)}
-    pilot_sessions = [TimingSession(f"pilot-{group}-{device.replace(':', '')}-b{batch}", "pilot", "control" if group == "dense_dense" else "conv",
-         group, device, batch, 0, "baseline" if group == "dense_dense" else "original_dense", 0)
-         for device in ("cpu", "cuda:0") for batch in (1, 64)
-         for group in ("dense_dense", "synthetic_256_8_r64")]
     ledger = {"schema": 2, "protocol_sha256": protocol["protocol_sha256"], "attempts": [],
               "charged_seconds": 0., "admission_wait_seconds": 0., "extra_noise_wait_seconds": 0.}
     results = []
-    for session in pilot_sessions:
+    for session in pilot_schedule():
         job = session_job(protocol, session, output / "pilot" / session.session_id, pilot=True)
         results.append(monitored_session(output, protocol, job, ledger))
     durations = [row["elapsed_seconds"] for row in ledger["attempts"] if row.get("returncode") == 0]
@@ -773,7 +822,7 @@ def run_pilot(output):
         # seconds each for profiler/trace work, then apply25% whole-series margin.
         profiler_seconds = 48 * (maximum + 2.)
         estimates[str(repeats)] = (1.25 * (predicted + profiler_seconds) + ledger["charged_seconds"]
-            + prepared["preparation_elapsed_seconds"] + 300) if complete else None
+            + prepared["preparation_elapsed_seconds"] + PILOT_PREFLIGHT_RESERVE) if complete else None
     pilot = {"schema": 2, "sessions": results, "attempts": ledger["attempts"],
         "charged_seconds": ledger["charged_seconds"], "admission_wait_seconds": ledger["admission_wait_seconds"],
         "extra_noise_wait_seconds": ledger["extra_noise_wait_seconds"],
@@ -794,7 +843,7 @@ def main():
     parser.add_argument("--historical", type=Path)
     parser.add_argument("--stage", choices=("prepare", "pilot", "freeze", "timing", "profile"))
     parser.add_argument("--repeats", type=int, default=100)
-    parser.add_argument("--preflight-seconds", type=float, default=300.)
+    parser.add_argument("--preflight-seconds", type=float, default=PILOT_PREFLIGHT_RESERVE)
     parser.add_argument("--worker", choices=("timing",))
     parser.add_argument("--job", type=Path)
     args = parser.parse_args()

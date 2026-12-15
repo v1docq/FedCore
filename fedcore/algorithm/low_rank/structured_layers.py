@@ -176,6 +176,15 @@ def restore_shared_basis(consumers):
     return common
 
 
+@torch.jit.script_if_tracing
+def _checked_token_indices(tokens: torch.Tensor, vocabulary: int) -> torch.Tensor:
+    if tokens.dtype != torch.int32 and tokens.dtype != torch.int64:
+        raise ValueError("embedding lookup requires integer token ids")
+    if bool(((tokens < 0) | (tokens >= vocabulary)).any()):
+        raise IndexError("embedding token outside vocabulary")
+    return tokens.reshape(-1).long()
+
+
 class GroupedEmbedding(nn.Module):
     """Lookup executes the selected group's short row; no full table is built."""
 
@@ -231,12 +240,8 @@ class GroupedEmbedding(nn.Module):
         self.validate_vocabulary_maps()
 
     def forward(self,tokens):
-        if not torch.jit.is_tracing():
-            if tokens.dtype not in (torch.int32,torch.int64):
-                raise ValueError("embedding lookup requires integer token ids")
-            if bool(((tokens<0)|(tokens>=self.num_embeddings)).any()):
-                raise IndexError("embedding token outside vocabulary")
-        flat=tokens.reshape(-1).long()
+        flat = (tokens.reshape(-1).long() if torch.onnx.is_in_onnx_export()
+                else _checked_token_indices(tokens, self.num_embeddings))
         group_ids=self.token_to_group[flat]; local_ids=self.token_to_local[flat]
         reference=self.coefficients[0]
         result=reference.new_zeros((flat.numel(),self.embedding_dim))

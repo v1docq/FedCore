@@ -13,7 +13,7 @@ from typing import Mapping, Sequence
 
 import torch
 
-from .approximation import NumericalDomainViolation, solve_weighted
+from .approximation import NumericalDomainViolation, _is_psd_spectrum, solve_weighted
 from .plans import MetricPolicy
 
 
@@ -375,7 +375,7 @@ def _metric_support(weight, moment, policy):
     except torch.linalg.LinAlgError as error:
         raise NumericalDomainViolation("metric eigensolve failed to converge") from error
     _finite(values, "metric eigenvalues")
-    if float(values.min()) < -tolerance:
+    if not _is_psd_spectrum(values):
         raise NumericalDomainViolation("moment must be positive semidefinite")
     values = _finite(values.clamp_min(0) + policy.ridge, "regularized eigenvalues")
     cutoff = (policy.rcond if policy.rcond is not None else torch.finfo(c.dtype).eps*len(c))*float(values.max())
