@@ -195,7 +195,7 @@ def _check_data(model, calibration, batch_size, workspace, peak):
 
 
 def _collect_rows(model, layer, calibration, *, batch_size, workspace, peak, reserve,
-                  single_call_per_batch=False):
+                  single_call_per_batch=False, clone_inputs=True):
     chunks, used = [], 0
     def capture(_layer, args):
         nonlocal used
@@ -219,7 +219,7 @@ def _collect_rows(model, layer, calibration, *, batch_size, workspace, peak, res
         with torch.no_grad():
             for batch in calibration.split(batch_size):
                 count_before = len(chunks)
-                model(batch.clone())
+                model(batch.clone() if clone_inputs else batch)
                 if single_call_per_batch and len(chunks) != count_before + 1:
                     raise MethodProfileError("Sequential observation requires the target exactly once in every calibration batch")
     finally:
