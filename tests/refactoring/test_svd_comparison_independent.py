@@ -266,4 +266,3 @@ def test_summary_pairs_by_architecture_and_seed_and_retains_failed_seed(tmp_path
     assert groups["asvd"]["failed_seeds"] == [41, 42, 43]
     assert groups["asvd"]["descriptive"]["test_accuracy_deltas"]["mean"] is None
     assert summary["counts"]["succeeded_candidates"] == 3
-

@@ -14,13 +14,19 @@ from torch import nn
 from fedcore.algorithm.low_rank.projection_profiles import (
     absorb_ctr_linear_blocks, espace_statistics, pela_regularizer,
     select_espace_projector, solve_ctr_field, solve_espace)
-from fedcore.algorithm.low_rank.projection_specs import ESPACE
+from fedcore.algorithm.low_rank.method_specs import ESPACE, MethodSpecError, parse_method
 from fedcore.algorithm.low_rank.statistics import StatisticsPassport
 from fedcore.algorithm.low_rank.coupled_layers import ReferenceAttention
 from fedcore.algorithm.low_rank.coupled_profiles import mode_product_factors, mlp_channel_fit
 from fedcore.algorithm.low_rank.coupled_execution import (
     CoupledProfileError, plan_coupled_profile, prepare_coupled_replacements)
 from fedcore.algorithm.low_rank.coupled_specs import FlatValueOutput
+
+
+@pytest.mark.parametrize("method,field", [("laser", "rho"), ("flat_mlp", "ridge")])
+def test_p3_method_specs_reject_numbers_outside_float_range(method, field):
+    with pytest.raises(MethodSpecError, match=field):
+        parse_method(method, {field: 10**1000})
 
 
 def _passport():
@@ -369,7 +375,7 @@ def test_checkpoint_attention_rejects_state_layout_conflicting_with_descriptor(t
     manager = CheckpointManager(str(tmp_path), auto_cleanup=False)
     payload = torch.load(io.BytesIO(manager.serialize_to_bytes(model)), weights_only=True)
     payload["state_dict"][name] = corrupt
-    with pytest.raises(CheckpointError):
+    with pytest.raises(CheckpointError, match="P3 attention state conflicts"):
         manager.restore(payload, model=model)
     torch.testing.assert_close(model.state_dict()[name], original, rtol=0, atol=0)
 
@@ -382,11 +388,13 @@ def test_checkpoint_rejects_invalid_fixed_projection_geometry(tmp_path, kind):
              CenteredPCAEmbedding(3,2,1,dtype=torch.float64))
     manager = CheckpointManager(str(tmp_path), auto_cleanup=False)
     payload = torch.load(io.BytesIO(manager.serialize_to_bytes(model)), weights_only=True)
+    assert type(manager.restore(payload)) is type(model)
     if kind == "espace_projector":
         payload["state_dict"]["projection"] *= 2
     elif kind == "ctr_basis":
         payload["state_dict"]["basis"] *= 2
     else:
         payload["state_dict"]["mean"] = torch.ones_like(model.mean)
-    with pytest.raises(CheckpointError):
+    message = "affine correction" if kind == "ctr_affine_correction" else "orthonormal"
+    with pytest.raises(CheckpointError, match=message):
         manager.restore(payload)

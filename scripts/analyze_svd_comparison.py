@@ -74,13 +74,45 @@ def _csv(path, rows):
                              if isinstance(value, (dict, list)) else value for key, value in row.items()})
 
 
+def validate_timing(plan, record, timing):
+    artifact = record.get("export", {}).get("artifact")
+    if (not artifact or not artifact.get("sha256") or timing.get("artifact") != artifact
+            or timing.get("status") != "succeeded"):
+        raise ValueError("Timing artifact differs from the exported candidate")
+    profile = timing["profile"]
+    expected = {key: plan[key] for key in ("batch_size", "threads", "warmup", "repeats")}
+    if (any(profile.get(key) != value for key, value in expected.items())
+            or profile.get("dtype") != "torch." + plan["dtype"]
+            or profile.get("runtime") != "torch.jit" or profile.get("concurrency") != 1
+            or profile.get("fresh_process") is not True):
+        raise ValueError("Timing profile differs from the comparison protocol")
+    raw = timing["raw_inference_ms"]
+    if len(raw) != plan["repeats"] or any(not math.isfinite(value) or value <= 0 for value in raw):
+        raise ValueError("Unexpected timing observations")
+    ordered = sorted(raw)
+    position = .95 * (len(ordered) - 1)
+    lo, hi = math.floor(position), math.ceil(position)
+    p95 = ordered[lo] + (ordered[hi] - ordered[lo]) * (position - lo)
+    expected_metrics = {"latency_p50_ms": statistics.median(raw), "latency_p95_ms": p95,
+                        "throughput_samples_s": 1000 * plan["batch_size"] / statistics.mean(raw)}
+    if any(not math.isclose(value, timing["metrics"][key], rel_tol=1e-12, abs_tol=1e-12)
+           for key, value in expected_metrics.items()):
+        raise ValueError("Stored timing metrics differ from raw observations")
+    return len(raw)
+
+
 def analyze(input_dir, output_dir):
     input_dir, output_dir = Path(input_dir), Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     plan = _read(input_dir / "protocol.json")
     rows, layers, resources, source_files = [], [], [], {}
+    seen_runs = set()
     for path in sorted(input_dir.glob("*-seed-*/run.json")):
         run = _read(path)
+        key = (run["architecture"], run["seed"])
+        if key in seen_runs:
+            raise ValueError("Duplicate run for an architecture and seed")
+        seen_runs.add(key)
         source_files[path.relative_to(input_dir).as_posix()] = _sha(path)
         directory = path.parent
         resource_file = directory / "resources.json"
@@ -96,20 +128,27 @@ def analyze(input_dir, output_dir):
                    "ranks": record.get("ranks", {}), "status": record["status"],
                    "reason": record.get("reason"), "baseline_hash": run["baseline_hash"],
                    "baseline_gate_passed": run["gate"]["passed"]}
-            if record["status"] == "succeeded":
+            trained_baseline = record is baseline and "storage" in record and "quality" in record
+            if record["status"] == "succeeded" or trained_baseline:
                 expected_hash = run["baseline_hash"]
                 if (not isinstance(expected_hash, str) or not expected_hash
                         or record.get("source_baseline_hash") != expected_hash):
                     raise ValueError("Candidate and trained baseline hashes disagree")
                 storage = record["storage"]
+                artifact_bytes = storage.get("artifact_file_bytes")
+                baseline_artifact = baseline["storage"].get("artifact_file_bytes")
+                if baseline["status"] != "succeeded":
+                    baseline_artifact = None
+                checkpoint = record.get("checkpoint", {})
                 row.update(tensor_bytes=storage["tensor_bytes"],
                            tensor_retained_fraction=storage["tensor_bytes"] / baseline["storage"]["tensor_bytes"],
                            tensor_saved_percent=100 * (1 - storage["tensor_bytes"] / baseline["storage"]["tensor_bytes"]),
-                           artifact_bytes=storage["artifact_file_bytes"],
-                           artifact_retained_fraction=storage["artifact_file_bytes"] / baseline["storage"]["artifact_file_bytes"],
-                           descriptor_bytes=storage["artifact_descriptor_json_bytes"],
-                           checkpoint_bytes=record["checkpoint"]["file_bytes"],
-                           checkpoint_metadata_json_bytes=record["checkpoint"]["metadata_json_bytes"],
+                           artifact_bytes=artifact_bytes,
+                           artifact_retained_fraction=artifact_bytes / baseline_artifact
+                               if artifact_bytes and baseline_artifact else None,
+                           descriptor_bytes=storage.get("artifact_descriptor_json_bytes"),
+                           checkpoint_bytes=checkpoint.get("file_bytes"),
+                           checkpoint_metadata_json_bytes=checkpoint.get("metadata_json_bytes"),
                            compression_seconds=record.get("compression_seconds"),
                            total_candidate_seconds=record.get("total_candidate_seconds"),
                            analytical_macs=analytical_macs(run["architecture"], record.get("ranks")),
@@ -137,17 +176,12 @@ def analyze(input_dir, output_dir):
                             layers.append({"row_id": key, "architecture": run["architecture"], "seed": run["seed"],
                                            "cohort": record["cohort"], "level": record["level"], "method": record["method"],
                                            "operator": operator, "role": role, **error})
-                if record.get("timing_job"):
+                if record["status"] == "succeeded" and record.get("timing_job"):
                     timing_file = directory / record["case_id"] / "timing.json"
                     if timing_file.exists():
                         timing = _read(timing_file)
-                        raw = timing["raw_inference_ms"]
-                        if len(raw) != plan["timing"]["repeats"]:
-                            raise ValueError("Unexpected timing sample count")
-                        if not math.isclose(statistics.median(raw), timing["metrics"]["latency_p50_ms"],
-                                            rel_tol=1e-12, abs_tol=1e-12):
-                            raise ValueError("Stored latency median differs from raw observations")
-                        row.update(timing_samples=len(raw), **timing["metrics"])
+                        samples = validate_timing(plan["timing"], record, timing)
+                        row.update(timing_samples=samples, **timing["metrics"])
                         source_files[timing_file.relative_to(input_dir).as_posix()] = _sha(timing_file)
             rows.append(row)
     baselines = {(row["architecture"], row["seed"]): row for row in rows if row["method"] == "baseline"}
