@@ -119,6 +119,9 @@ def _artifact_runners(pilot_path, search_path):
     if panel["status"] != "completed":
         raise ValueError("CPU timing requires a complete panel")
     seal = json.loads((panel_file.parent / "selection.json").read_text(encoding="utf-8"))
+    finalists = [row for row in panel["searches"] if (row["seed"], row["arm"]) == (101, "E2")]
+    if len(finalists) != 1 or finalists[0]["selection"] != seal.get("101-E2"):
+        raise ValueError("CPU timing requires the selected finalist from the seed 101 E2 search")
     if "101-E2" not in seal:
         return None
     if seal["dense"] != rows["dense_recovery"]:
