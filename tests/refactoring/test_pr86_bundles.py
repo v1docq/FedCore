@@ -1,5 +1,6 @@
 """Shape, allocation and naming checks for the data-only model bundle."""
 from collections import OrderedDict
+import os
 
 import pytest
 import torch
@@ -7,6 +8,31 @@ from torch import nn
 
 from fedcore.external_runtime.contracts import ContractError
 from fedcore.external_runtime.models import build_model, load_model_bundle, model_descriptor, save_model_bundle
+from fedcore.tools.export import ExportError, export_to_torchscript
+
+
+@pytest.mark.parametrize('existing', [True, False])
+@pytest.mark.parametrize('locked', ['model.pt', 'model.pt.json'])
+def test_locked_destination_preserves_previous_export_pair(existing, locked, tmp_path, monkeypatch):
+    path = tmp_path / 'model.pt'
+    if existing:
+        export_to_torchscript(nn.Linear(2, 1), path, torch.ones(1, 2))
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    replace = os.replace
+    attempts = []
+
+    def deny(source, destination):
+        if destination == tmp_path / locked:
+            attempts.append(destination)
+            raise PermissionError('file locked')
+        replace(source, destination)
+
+    monkeypatch.setattr(os, 'replace', deny)
+    with pytest.raises(ExportError) as error:
+        export_to_torchscript(nn.Linear(3, 1), path, torch.ones(1, 3))
+    assert error.value.code == 'publication_failed'
+    assert len(attempts) == 1
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
 
 
 @pytest.mark.parametrize('named', [True, False])
