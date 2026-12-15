@@ -12,6 +12,7 @@ from fedcore.algorithm.heterogeneous.search import (
 )
 from fedcore.algorithm.low_rank import grammar_search as engine
 from fedcore.algorithm.low_rank.grammar_search import GrammarFitness, GrammarSearchConfig
+from fedcore.algorithm.pruning.sparse.cv_channels import BLOCK_OUTPUTS, BLOCK_PATHS
 from fedcore.algorithm.low_rank.search_selection import (
     SearchObjective, SearchObjectives, SurvivorSelection, age2_truncation, survivor_indices, truthful_crowding,
 )
@@ -121,6 +122,8 @@ def test_exact_admission_rechecks_the_charged_journal_receipts_and_front(monkeyp
 
     space = _space(monkeypatch)
     blocks = ("layer1.0", "layer1.1")
+    space.domains += tuple(HeterogeneousDomain(region, (BlockRecipe(),))
+                           for region in BLOCK_PATHS if region not in blocks)
     monkeypatch.setattr(comparison, "EXACT_BLOCKS", blocks)
     monkeypatch.setattr(comparison, "compile_genotype",
                         lambda genotype, space: SimpleNamespace(fingerprint=fingerprint(genotype_payload(genotype))))
@@ -133,15 +136,22 @@ def test_exact_admission_rechecks_the_charged_journal_receipts_and_front(monkeyp
     def emit(event):
         local.append(ledger, **event)
 
-    payload = comparison.exact_two_block_table(space, blocks, lambda workflow: GrammarFitness(.2, 100),
+    errors = iter(.2 + index / 1000 for index in range(9))
+    payload = comparison.exact_two_block_table(space, blocks, lambda workflow: GrammarFitness(next(errors), 100),
                                                deadline=10., emit=emit, clock=lambda: 0.)
     artifacts = {}
     for event in payload["trace"]:
         workflow = event["workflow_fingerprint"]
         attempt = tmp_path / "exact-cells" / workflow
-        attempt.mkdir(parents=True)
-        artifact = dict(manifest=str(attempt / "artifact" / "manifest.json"), manifest_sha=workflow,
-                        bytes=100, workflow=workflow, quality=quality)
+        manifest = attempt / "artifact" / "manifest.json"
+        manifest.parent.mkdir(parents=True)
+        recipes = {gene["aliases"][0]: gene["recipe"] for gene in event["genotype"]["genes"]}
+        local.publish(manifest, dict(workflow_fingerprint=workflow, representation=dict(version=1,
+            block_widths=[recipes[region]["keep_channels"] or width for region, width in zip(BLOCK_PATHS, BLOCK_OUTPUTS)],
+            conv2_ranks=[recipes[region]["rank"] for region in BLOCK_PATHS]),
+            selected_conv_paths=[], selected_conv_nodes={}))
+        artifact = dict(manifest=str(manifest), manifest_sha=local.sha(manifest),
+                        bytes=100, workflow=workflow, quality=dict(quality, cross_entropy=event["fitness"][0]))
         receipt = attempt / "receipt.json"
         local.publish(receipt, dict(artifact, status="succeeded", validation_rows=4000,
                                     validation_identity="split:Vsearch", workflow_fingerprint=workflow))
@@ -152,6 +162,18 @@ def test_exact_admission_rechecks_the_charged_journal_receipts_and_front(monkeyp
     table_path = ledger.with_suffix(".json")
     table_path.write_text(json.dumps(dict(payload, evidence_sha256=fingerprint(payload))), encoding="utf-8")
     assert comparison.validate_exact_table(table_path, pilot) is None
+    valid_journal = ledger.read_text(encoding="utf-8")
+    tampered = [json.loads(line) for line in valid_journal.splitlines()]
+    for key in ("genotype", "canonical_attempt_key"):
+        for offset in (0, 1):
+            tampered[0 + offset][key], tampered[2 + offset][key] = tampered[2 + offset][key], tampered[0 + offset][key]
+    ledger.write_text("\n".join(map(json.dumps, tampered)) + "\n", encoding="utf-8")
+    forged = dict(payload, trace=tampered[1::2], front=tampered[1:2], journal_sha256=local.sha(ledger))
+    table_path.write_text(json.dumps(dict(forged, evidence_sha256=fingerprint(forged))), encoding="utf-8")
+    with pytest.raises(ValueError, match="representation differs"):
+        comparison.validate_exact_table(table_path, pilot)
+    ledger.write_text(valid_journal, encoding="utf-8")
+    payload["journal_sha256"] = local.sha(ledger)
     payload["front"].pop()
     table_path.write_text(json.dumps(dict(payload, evidence_sha256=fingerprint(payload))), encoding="utf-8")
     with pytest.raises(ValueError, match="front does not match"):
