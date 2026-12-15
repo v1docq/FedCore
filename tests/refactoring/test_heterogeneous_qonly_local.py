@@ -1,11 +1,14 @@
+from dataclasses import replace
 import json
 from pathlib import Path
 import time
+from types import SimpleNamespace
 
 import pytest
 
 from fedcore.experiments import heterogeneous_qonly_local as qonly
-from fedcore.experiments.heterogeneous_local import MODEL_SHA, PILOT_SEQUENCE, pilot_gate, publish, sha
+from fedcore.experiments.heterogeneous_local import MODEL_SHA, PILOT_SEQUENCE, append, pilot_gate, publish, sha
+from fedcore.experiments.heterogeneous_runtime import RecoveryConfig, recovery_tape
 
 
 def saved_pilot(root):
@@ -19,7 +22,11 @@ def saved_pilot(root):
         status="failed", sgd_attempted=200, sgd_completed=200,
         failure={"message": "FileNotFoundError: float-inferred.onnx"},
     ))
-    publish(original / "pilot.jsonl", {})
+    rows = {name: dict(seconds=20., bytes=100, quality={"cross_entropy": .2, "accuracy": .95})
+            for name, _ in PILOT_SEQUENCE if name != "Q_only"}
+    for index, (name, row) in enumerate(rows.items()):
+        work = original if index < 4 else continued
+        append(work / "pilot.jsonl", name=name, **row)
     for path, state in ((original, "failed"), (continued, "completed")):
         publish(path / "supervisor.json", dict(status=state, owned_gone=True))
     dependencies = dict(prior_plan=original.parent / "plan.json",
@@ -28,8 +35,6 @@ def saved_pilot(root):
         stage="pilot", inputs={k: sha(path) for k, path in dependencies.items()},
         **{k: str(path) for k, path in dependencies.items()},
     ))
-    rows = {name: dict(seconds=20., bytes=100, quality={"cross_entropy": .2, "accuracy": .95})
-            for name, _ in PILOT_SEQUENCE if name != "Q_only"}
     path = continued / "pilot.json"
     publish(path, dict(status="partial", rows=rows, model_sha=MODEL_SHA, gate=pilot_gate(rows)))
     return path, failed
@@ -48,6 +53,32 @@ def test_q_only_rejects_recovery_if_previously_materialized_weights_appear(tmp_p
     (failure.parent / "recovered.pt").write_bytes(b"unsealed")
     with pytest.raises(ValueError, match="no sealed Q-only weights"):
         qonly._prior_context(pilot)
+
+
+def test_q_only_rejects_a_changed_cycle_duration_even_with_a_recomputed_gate(tmp_path):
+    pilot, _ = saved_pilot(tmp_path)
+    result = json.loads(pilot.read_text(encoding="utf-8"))
+    result["rows"]["uniform_P"]["seconds"] = 19.
+    result["gate"] = pilot_gate(result["rows"])
+    pilot.write_text(json.dumps(result), encoding="utf-8")
+    with pytest.raises(ValueError, match="cycle duration differs"):
+        qonly._prior_context(pilot)
+
+
+def test_q_only_rejects_a_changed_augmentation_seed(tmp_path):
+    fit = tuple(range(128))
+    config = RecoveryConfig(updates=200)
+    tape = recovery_tape(fit, model_seed=20261124, config=config)
+    cv = SimpleNamespace(config=config, tape=tape, data=SimpleNamespace(roles=SimpleNamespace(fit=fit)))
+    work = tmp_path / "work"
+    work.mkdir()
+    sources = {f"fedcore/experiments/{name}": sha(Path(qonly.__file__).with_name(name))
+               for name in ("heterogeneous_data.py", "heterogeneous_runtime.py")}
+    publish(tmp_path / "plan.json", {"source_files": sources})
+    qonly._verify_recovery_tape(cv, work)
+    cv.tape = (replace(tape[0], augmentation_seed=tape[0].augmentation_seed + 1), *tape[1:])
+    with pytest.raises(ValueError, match="current recovery tape differs"):
+        qonly._verify_recovery_tape(cv, work)
 
 
 def test_copy_preserves_deployment_and_anchors_it_to_new_root(tmp_path, monkeypatch):
