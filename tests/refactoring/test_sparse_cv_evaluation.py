@@ -1,6 +1,7 @@
 """CPU integrity, lineage and orchestration contracts; no GPU execution."""
 import copy
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -13,7 +14,8 @@ import pytest
 from fedcore.experiments import cv_sparse_evaluation as module
 
 
-RESULTS = Path(__file__).resolve().parents[2]/'docs/svd_compression/results'
+RESULTS = Path(os.environ.get(
+    'FEDCORE_A100_TEST_ARCHIVES', Path(__file__).resolve().parents[2]/'docs/svd_compression/results'))
 
 
 def predictions(rows=5000):
