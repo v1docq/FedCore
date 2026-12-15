@@ -392,7 +392,7 @@ def run_worker(config, directory, *, window, deadline):
     return results
 
 
-def package_timing(receipt, package, hardware):
+def package_timing(receipt, package, hardware, *, arm=None):
     """Map a measured package to typed archive metrics, retaining rejected values."""
     from dataclasses import asdict
     from fedcore.algorithm.heterogeneous.selection import Measurement, MeasurementStatus
@@ -401,7 +401,13 @@ def package_timing(receipt, package, hardware):
     profile = receipt.get("profile")
     if not profile or profile.get("id") != hardware:
         return unavailable, unavailable
-    matched = [arm for arm, item in receipt["packages"].items() if item == asdict(package)]
+    identity = asdict(package)
+    if arm is None:
+        matched = [name for name, item in receipt["packages"].items() if item == identity]
+    else:
+        item = receipt["packages"].get(arm, {})
+        del identity["manifest_path"]
+        matched = [arm] if {key: value for key, value in item.items() if key != "manifest_path"} == identity else []
     if len(matched) != 1:
         return unavailable, unavailable
     arm, = matched

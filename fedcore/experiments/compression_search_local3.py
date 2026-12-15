@@ -36,7 +36,7 @@ def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def source_witnesses(source_root, matrix_root):
+def source_witnesses(source_root, matrix_root, *, published_inventory=PUBLISHED_INVENTORY):
     """Read only permitted historical files, never train/test tensor files."""
     source_root, matrix_root = Path(source_root), Path(matrix_root)
     files = {}
@@ -57,7 +57,7 @@ def source_witnesses(source_root, matrix_root):
         if path.resolve().parent != matrix_root.resolve() or sha(path) != record["source_sha256"]:
             raise RuntimeError("Historical matrix manifest/source changed")
         matrix[path.name] = sha(path)
-    published = {row["path"]: row["sha256"] for row in read_json(PUBLISHED_INVENTORY)}
+    published = {row["path"]: row["sha256"] for row in read_json(published_inventory)}
     for prefix, current in (("sources/", files), ("matrix-sources/", matrix)):
         for relative, digest in current.items():
             if published.get(prefix+relative) != digest:

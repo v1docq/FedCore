@@ -1,5 +1,6 @@
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, replace
+from hashlib import sha256
 import json
 
 import pytest
@@ -70,6 +71,35 @@ def test_timing_keeps_separate_samples_and_exact_call_charges(tmp_path, monkeypa
     assert rejected["p95_b1_ms"]["reasons"] == ["window_repeatability_failed"]
     assert rejected["p95_b1_ms"]["status"] == "rejected"
     assert rejected["throughput_b128"]["practical_speedup_confirmed"]
+    from scripts.run_heterogeneous_ort_timing import _verified_timing
+
+    def write(path, value):
+        raw = json.dumps(value).encode()
+        path.write_bytes(raw)
+        return sha256(raw).hexdigest()
+
+    sealed_config = dict(config, pilot_sha256="pilot")
+    digest = write(tmp_path / "config.json", sealed_config)
+    for index, row in enumerate(windows, 1):
+        prepared = _window(sealed_config, index, row["metrics"])
+        directory = tmp_path / f"window-{index}"
+        directory.mkdir()
+        admission = dict(prepared["admission"], pid=index)
+        write(directory / "admission.json", admission)
+        write(directory / "profile.json", prepared["profile"])
+        for batch, metric in timing.MODES.items():
+            write(directory / f"batch-{batch}.json", prepared["metrics"][metric])
+        write(directory / "window.json", dict(profile_id=prepared["profile"]["id"], pid=index,
+                                              metrics=prepared["metrics"]))
+    forged = dict(config_sha256=digest, packages=config["packages"], pilot_sha256="pilot",
+                  windows={"1": "completed", "2": "completed"}, metrics=deepcopy(rejected))
+    forged["metrics"]["p95_b1_ms"]["status"] = "accepted"
+    recovered = _verified_timing(tmp_path / "timing.json", forged)["metrics"]
+    assert recovered["p95_b1_ms"]["status"] == "rejected"
+    assert recovered["p95_b1_ms"]["arms"]["dense"]["p95"] == 2.
+    assert recovered["throughput_b128"]["status"] == "accepted"
+    (tmp_path / "window-2" / "window.json").unlink()
+    assert _verified_timing(tmp_path / "timing.json", forged)["metrics"]["throughput_b128"]["status"] == "unavailable"
     windows[1]["metrics"]["throughput_b128"]["samples"]["hybrid"].pop()
     incomplete = timing.combine_windows(windows, config=config)["metrics"]
     assert incomplete["throughput_b128"]["reasons"] == ["incomplete_observations"]
@@ -105,6 +135,9 @@ def test_a_failed_metric_keeps_raw_values_but_cannot_be_an_objective():
     p95, throughput = timing.package_timing(receipt, package, "cpu")
     assert p95.value == 7. and not p95.admitted()
     assert throughput.value == 60. and throughput.admitted()
+    copied = replace(package, manifest_path="copied/manifest.json")
+    assert timing.package_timing(receipt, copied, "cpu", arm="dense") == (p95, throughput)
+    assert all(value.status is MeasurementStatus.UNAVAILABLE for value in timing.package_timing(receipt, copied, "cpu"))
     assert all(value.status is MeasurementStatus.UNAVAILABLE for value in timing.package_timing(receipt, package, "rtx"))
 
 
@@ -156,10 +189,14 @@ def test_pilot_report_requires_a_successful_timely_independent_receipt(tmp_path)
     cycle.mkdir()
     row = dict(manifest=str(cycle / "artifact" / "manifest.json"), manifest_sha="manifest",
                quality=dict(rows=4000, cross_entropy=.2, accuracy=.91), bytes=10, workflow="workflow")
-    receipt = dict(row, status="succeeded", validation_rows=4000, validation_identity="known:Vsearch")
+    receipt = dict(row, status="succeeded", validation_rows=4000, validation_identity="known:Vsearch",
+                   sgd_attempted=200, sgd_completed=200)
     evidence = cycle / "receipt.json"
     evidence.write_text(json.dumps(receipt), encoding="utf-8")
     assert _pilot_attempt("hybrid", row, "known:Vsearch", []) is None
+    assert _pilot_attempt("S0", row, "known:Vsearch", []) == "late_or_incomplete"
+    evidence.write_text(json.dumps(dict(receipt, sgd_completed=199)), encoding="utf-8")
+    assert _pilot_attempt("hybrid", row, "known:Vsearch", []) == "late_or_incomplete"
     expected_rejections = {"failed": "late_or_incomplete", "late": "late_or_incomplete",
                            "backend": "backend_not_admitted", "wrong_split": "late_or_incomplete"}
     for kind, change in (("failed", dict(status="failed")), ("late", dict(completed_within_deadline=False)),
