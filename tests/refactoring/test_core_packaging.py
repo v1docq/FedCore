@@ -343,11 +343,15 @@ assert SUPPORTED_CONTRACT_VERSIONS == (1, 2, 3, 4)
 from fedcore.algorithm.pruning.sparse.execution import transform_sparse
 from fedcore.algorithm.pruning.sparse.specs import HASSLEFreeSpec, NMStructure
 from fedcore.algorithm.pruning.sparse.moe import ReferenceMoE, MoECompressionSpec
+moe_source = ReferenceMoE(4, 6, 3, 1).eval()
+# Calibration must cover both retained experts after the router is narrowed.
+with torch.no_grad():
+    moe_source.router.weight.copy_(torch.tensor([[2., 1., 0., 0.], [0., 2., 1., 0.], [1., 0., 2., 0.]]))
+moe_inputs = torch.eye(4)[:3].repeat(3, 1)
 for source,inputs,method,spec in (
     (nn.Linear(8,4).eval(),torch.randn(9,8),'hassle_free',
      HASSLEFreeSpec(structure=NMStructure(rank=1),outer_steps=1,inner_steps=2)),
-    (ReferenceMoE(4,6,3,1).eval(),torch.randn(9,4),'moe_i2',
-     MoECompressionSpec((0,2),(1,1))),
+    (moe_source, moe_inputs, 'moe_i2', MoECompressionSpec((0, 2), (1, 1))),
 ):
     sparse = transform_sparse(source,method,spec,calibration=inputs).model.eval()
     manager.save_to_file(manager.serialize_to_bytes(sparse),path)
