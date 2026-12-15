@@ -272,3 +272,55 @@ def test_launch_rejects_non_gnu_timeout_before_artifact_read_or_spawn(tmp_path, 
     with pytest.raises(PilotError, match="GNU timeout"):
         diagnostic.launch(config_path=config_path, data_root="/unused", run_directory=tmp_path / "never")
     assert not (tmp_path / "never").exists()
+
+
+@pytest.mark.parametrize("final_check_passes", [True, False])
+def test_paired_worker_publishes_receipt_after_final_boundary_check(tmp_path, monkeypatch, final_check_passes):
+    import time
+    import torch
+
+    from fedcore.algorithm.heterogeneous import backend
+    from fedcore.algorithm.low_rank import cv_execution
+    from fedcore.experiments import heterogeneous_data
+
+    cfg = config(rows=2, batch_size=2)
+    boundary = {"source_revision": cfg.source_revision}
+    started = time.monotonic()
+    plan = SimpleNamespace(run_directory=str(tmp_path), data_root="fixture", started_at=started, script=diagnostic.__file__)
+    monkeypatch.setattr(diagnostic, "_diagnostic_config", lambda *_: (cfg, "frozen"))
+    monkeypatch.setattr(diagnostic, "_admit_worker", lambda *_: (
+        {"declared_uuid": cfg.gpu_uuid}, boundary, started + 180.))
+    monkeypatch.setattr(diagnostic, "artifact_snapshot", lambda _: {"model.onnx": "unchanged"})
+    monkeypatch.setattr(diagnostic, "_runtime_versions", lambda _: {"runtime": "cpu fixture"})
+
+    calibration = torch.zeros((2000, 3, 32, 32), dtype=torch.float32)
+    data = SimpleNamespace(fingerprint=diagnostic.DATA_SHA256, calibration_tensor=lambda: calibration,
+                           roles=SimpleNamespace(sha256=diagnostic.ROLES_SHA256, calibration=tuple(range(len(calibration)))))
+    monkeypatch.setattr(heterogeneous_data, "CifarTrainingData", lambda *_, **_options: data)
+    monkeypatch.setattr(cv_execution, "_calibration", lambda _: diagnostic.CALIBRATION_SHA256)
+
+    def logits(value):
+        return np.zeros((len(value), 10), dtype=np.float32)
+
+    monkeypatch.setattr(backend, "_ort_session", lambda _: SimpleNamespace(
+        run=lambda _, inputs: [logits(inputs["images"])]))
+    monkeypatch.setattr(backend, "TensorRTDeployment", lambda *_: logits)
+    final_calls = []
+
+    def final_check(root, control, launch_time, role):
+        final_calls.append((root, control, launch_time, role))
+        if not final_check_passes:
+            raise PilotError("final boundary lost")
+        return boundary
+
+    monkeypatch.setattr(diagnostic.container, "_boundary", final_check)
+    assert diagnostic.run_worker(plan) == (0 if final_check_passes else 1)
+    assert final_calls == [(tmp_path, cfg.control_config(), started, "worker")]
+    receipt = json.loads((tmp_path / "diagnostic-receipt.json").read_text(encoding="utf-8"))
+    assert receipt["status"] == ("complete" if final_check_passes else "failed")
+    assert receipt["summary"]["unique_calibration_rows"] == 2
+    assert receipt["summary"]["within_original_tolerance"]
+    assert not receipt["deployment_accepted"]
+    assert receipt["sgd_attempted"] == receipt["engine_builds"] == receipt["searches"] == 0
+    if not final_check_passes:
+        assert receipt["failure"] == {"type": "PilotError", "message": "final boundary lost"}
