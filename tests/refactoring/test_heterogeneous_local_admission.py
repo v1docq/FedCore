@@ -10,8 +10,8 @@ from scripts.run_heterogeneous_local import _admission_evidence
 
 def monitored(work, result, *, status="completed"):
     work.mkdir(parents=True, exist_ok=True)
-    cv.publish(work / "supervisor.json", dict(status=status, owned_gone=True, returncode=0))
-    cv.publish(work / "result.json", result)
+    (work / "supervisor.json").write_text(json.dumps(dict(status=status, owned_gone=True, returncode=0)), encoding="utf-8")
+    (work / "result.json").write_text(json.dumps(result), encoding="utf-8")
 
 
 def test_search_requires_an_accepted_pilot_producer(tmp_path, monkeypatch):
@@ -26,7 +26,7 @@ def test_search_requires_an_accepted_pilot_producer(tmp_path, monkeypatch):
         _admission_evidence("search", filenames, "GPU-1")
     monitored(work, pilot)
     assert len(_admission_evidence("search", filenames, "GPU-1")) == 3
-    cv.publish(work / "pilot.json", dict(pilot, rows={"forged": {}}))
+    (work / "pilot.json").write_text(json.dumps(dict(pilot, rows={"forged": {}})), encoding="utf-8")
     with pytest.raises(ValueError, match="must admit search"):
         _admission_evidence("search", filenames, "GPU-1")
 
@@ -45,7 +45,7 @@ def test_gpu_timing_requires_four_matching_preliminary_control_windows(tmp_path)
     assert len(_admission_evidence("gpu_timing", {"noise": str(path)}, "GPU-1")) == 8
     with pytest.raises(ValueError, match="different provenance"):
         _admission_evidence("gpu_timing", {"noise": str(path)}, "GPU-2")
-    cv.publish(path, dict(receipt, stage="gpu_timing"))
+    path.write_text(json.dumps(dict(receipt, stage="gpu_timing")), encoding="utf-8")
     with pytest.raises(ValueError, match="preliminary A/A control stage"):
         _admission_evidence("gpu_timing", {"noise": str(path)}, "GPU-1")
 
