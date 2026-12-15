@@ -188,11 +188,10 @@ class BasePruner(BaseCompressionModel):
 
     def fit(self, input_data: InputData):
         self._init_trainer_model_before_model_after_and_incapsulate_hooks(input_data)
-        self.trainer.fit(input_data)
+        # Pruning hooks change the structure in place after the initial checkpoint.
+        self.model_after = self.trainer.fit(input_data)
 
-        # Record post-pruning state in registry
-        if self._model_id_after: #TODO needs correct after BIG MERGE, metrics={}, but in PR "Model registry #33" was some logic...
-            #see https://github.com/v1docq/FedCore/pull/33/changes#diff-1daf615c5d95ece4d88e9dba62102d4a9b983c3e794187c9aac2fbf62c1a601eR209
+        if self._model_id_after:
             self._registry.update_metrics(
                 fedcore_id=self._fedcore_id,
                 model_id=self._model_id_after,

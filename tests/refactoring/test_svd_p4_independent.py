@@ -5,6 +5,7 @@ closed examples expose operator changes and protocol bypasses; covariance
 eigendecomposition independently checks the SVD-based IPCA transition.
 """
 from copy import deepcopy
+from dataclasses import replace
 import io
 import math
 import random
@@ -63,7 +64,8 @@ def _run_one(model, data, labels, objective, *, learning_rate=0.01):
         objective.before_step(model, optimizer)
         optimizer.step()
         objective.after_step(model, optimizer)
-    return {"updates": 1, "training_role": "train"}
+    split = TensorSplit(data, labels, tuple(f"train-{i}" for i in range(len(data))))
+    return {"updates": 1, "training_role": "train", "training_data": split.manifest()}
 
 
 @pytest.mark.parametrize("spec", SPECS)
@@ -86,12 +88,62 @@ def test_public_boundary_rejects_fabricated_optimizer_transition(spec, omission)
                 if omission != "optimizer_step":
                     optimizer.step()
                 objective.after_step(model, optimizer)
-        return {"updates": updates, "training_role": "train"}
+        split = TensorSplit(data, labels, tuple(f"train-{i}" for i in range(len(data))))
+        return {"updates": updates, "training_role": "train", "training_data": split.manifest()}
 
     with pytest.raises(LearnedProfileError):
         transform_method(source, data, spec, target_paths=("0",), batch_size=2,
                          recovery_executor=executor)
     assert all(torch.equal(value, snapshot[name]) for name, value in source.state_dict().items())
+
+
+@pytest.mark.parametrize("spec", SPECS)
+def test_stale_gradients_do_not_count_as_a_second_backward(spec):
+    source, data, labels = _case()
+    split = TensorSplit(data, labels, tuple(f"train-{i}" for i in range(len(data))))
+
+    def executor(model, stage, updates, objective):
+        optimizer = torch.optim.Adam(p for p in model.parameters() if p.requires_grad)
+        with objective:
+            for start in (0, 3):
+                loss = objective(model, data[start:start+3], labels[start:start+3])
+                if start == 0:
+                    loss.backward()
+                objective.before_step(model, optimizer)
+                optimizer.step()
+                objective.after_step(model, optimizer)
+        return {"updates": updates, "training_role": "train", "training_data": split.manifest()}
+
+    with pytest.raises(LearnedProfileError, match="backward"):
+        transform_method(source, data, replace(spec, updates=2), target_paths=("0",),
+                         recovery_executor=executor)
+
+
+@pytest.mark.parametrize("tamper", ["missing", "role", "no_hash", "bad_hash", "duplicate", "count", "x", "y"])
+def test_external_executor_requires_compatible_training_data(tamper):
+    source, data, labels = _case()
+
+    def executor(model, stage, updates, objective):
+        report = _run_one(model, data, labels, objective)
+        manifest = report["training_data"]
+        if tamper == "missing":
+            report.pop("training_data")
+        elif tamper == "role":
+            manifest["role"] = "validation"
+        elif tamper == "no_hash":
+            manifest.pop("y_sha256")
+        elif tamper == "bad_hash":
+            manifest["x_sha256"] = "z" * 64
+        elif tamper == "duplicate":
+            manifest["ids"][1] = manifest["ids"][0]
+        elif tamper == "count":
+            manifest["ids"].pop()
+        else:
+            manifest[tamper + "_shape"][1] += 1
+        return report
+
+    with pytest.raises(LearnedProfileError, match="training_data"):
+        transform_method(source, data, SPECS[0], target_paths=("0",), recovery_executor=executor)
 
 
 @pytest.mark.parametrize("spec", SPECS)
