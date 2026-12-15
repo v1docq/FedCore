@@ -36,20 +36,37 @@ def test_local2_parent_import_stays_outside_ml_runtime():
     subprocess.run([sys.executable, "-c", code], cwd=repo, check=True, timeout=30)
 
 
-def test_timed_out_direct_admission_is_reported_as_partial(tmp_path, monkeypatch):
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_direct_admission_reports_partial_only_when_interrupted(tmp_path, monkeypatch, interrupted):
+    from fedcore.algorithm.low_rank import grammar_search
     from fedcore.experiments import compression_search_digits_evaluation as evaluate
+    from fedcore.experiments import compression_search_evaluation as common
 
     def expire(_job):
-        raise evaluate.DigitsDeadline("expired before direct admission")
+        if interrupted:
+            raise evaluate.DigitsDeadline("expired before direct admission")
+
+    class Evaluator:
+        rows = []
+        context_sha256 = "context"
+
+        def __call__(self, _):
+            self.rows.append({"status": "finite"})
 
     source = SimpleNamespace(seed=19901, manifest={})
-    evaluator = SimpleNamespace(rows=[], context_sha256="context")
+    evaluator = Evaluator()
     monkeypatch.setattr(evaluate, "source_evaluator", lambda *_: (source, None, evaluator))
     monkeypatch.setattr(evaluate, "check_deadline", expire)
+    monkeypatch.setattr(common, "compile_checked", lambda genotype, *_: genotype)
+    monkeypatch.setattr(grammar_search, "run_grammar_search", lambda *args, **kwargs: {
+        "status": "succeeded", "stop_reason": "time_budget", "charged_evaluations": 6,
+        "trace": [{"event": "population", "generation": 2, "size": 4}],
+    })
     manifest = tmp_path / "sources/19901/manifest.json"
     manifest.parent.mkdir(parents=True)
     manifest.write_text("{}", encoding="utf-8")
     deadline = time.perf_counter() + 30
     result = worker._evaluate_job(dict(kind="admission", directory=str(tmp_path), output=str(tmp_path),
         split_seed=19901, package_deadline=deadline, admission_deadline=deadline, compute_admission_deadline=deadline))
-    assert result["partial"] and result["stop_reason"] == "time_budget" and result["evaluations"] == []
+    assert result["partial"] is interrupted and result["stop_reason"] == "time_budget"
+    assert bool(result["evaluations"]) is not interrupted
