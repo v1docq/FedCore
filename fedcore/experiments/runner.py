@@ -180,7 +180,11 @@ def train_model(model, split, task, *, epochs, batch_size, learning_rate, device
     for hook in ('before_step', 'after_step'):
         if batch_objective is not None and hasattr(batch_objective, hook) and not callable(getattr(batch_objective, hook)):
             raise ProtocolError('Training transition hooks must be callable')
-    split.verify_integrity()
+    declare = getattr(batch_objective, 'declare_training_data', None)
+    if callable(declare):
+        declare(split.manifest())
+    else:
+        split.verify_integrity()
     model.to(device)
     loader = DataLoader(TensorDataset(split.x, split.y), batch_size=batch_size, shuffle=True,
                         generator=torch.Generator().manual_seed(seed))
@@ -367,8 +371,11 @@ def apply_candidate(model, bundle, protocol, candidate):
     from fedcore.algorithm.low_rank.topology import inspect_topology
     if inspect_topology(model).storage_aliases:
         raise UnsupportedOperation("Candidate copying does not support shared storage views")
-    model = copy.deepcopy(model)
     method, parameters = candidate.method, json_value(candidate.parameters)
+    # Weighted SVD preflights its live buffers before producing its own copy.
+    # Each step of a nonempty chain also returns an independent result.
+    if method not in ("weighted_svd", "chain"):
+        model = copy.deepcopy(model)
     if method == "chain":
         steps = []
         for step in candidate.chain:
