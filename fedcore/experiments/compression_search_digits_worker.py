@@ -306,6 +306,7 @@ def _evaluate_job(job):
     return {"model_seed": source.seed, "split_seed": source.seed, "search_seed": job.get("search_seed"),
         "budget": job.get("budget"), "mode": job.get("mode"), "deadline": deadline,
         "search": search, "stop_reason": reason, "evaluations": evaluator.rows,
+        "partial": kind in ("admission", "oracle") and reason == "time_budget",
         "complete_catalog": kind == "oracle" and len(evaluator.rows) == 440,
         "source_manifest_sha256": _sha(_source_dir(job) / "manifest.json"),
         "evaluation_context_sha256": evaluator.context_sha256}
