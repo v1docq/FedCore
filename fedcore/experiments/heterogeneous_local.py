@@ -23,7 +23,7 @@ RECIPES = ("dense_recovery", "uniform_P", "uniform_SVD", "Q_only",
 PILOT_SEQUENCE = (("S0", "dense_recovery"), *((name, name) for name in RECIPES),
                   ("dense_repeat", "dense_recovery"), ("hybrid_repeat", "uniform_P_SVD_Q"))
 ORDERS = ((101, ("E0", "E1", "E2")), (211, ("E2", "E1", "E0")))
-WINDOWS = dict(noise=2700, pilot=5400, search=21600, cpu_timing=1800, gpu_timing=1800)
+WINDOWS = dict(noise=2700, pilot=5400, q_only=1200, search=21600, cpu_timing=1800, gpu_timing=1800)
 
 
 def sha(path):
