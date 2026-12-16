@@ -1,6 +1,7 @@
 """CPU quantization with independent baselines and observable QAT stages."""
 from copy import deepcopy
 from dataclasses import dataclass
+from itertools import chain
 from typing import Optional
 import torch
 from torch import nn
@@ -48,43 +49,53 @@ class BaseQuantizer(BaseCompressionModel):
         super().__init__(params)
         self.quant_type=params.get('quant_type','dynamic')
         self.backend=params.get('backend','fbgemm')
+        self.allow_conv = params.get('allow_conv', True)
         self.dtype=params.get('dtype',torch.qint8)
         self.device=torch.device('cpu')
         self.qat_params=dict(params.get('qat_params') or {})
         self.history={'train_loss':[],'val_loss':[]}
         self.quantization_result=QuantizationResult('not_started',self.quant_type)
 
-    def _get_example_input(self,input_data):
-        loader=getattr(input_data,'calibration_dataloader',None)
-        if loader is None:loader=input_data.train_dataloader
-        batch=next(iter(loader))
-        return (batch[0] if isinstance(batch,(tuple,list)) else batch).detach().cpu()
-
     def _init_model(self,input_data):
         source=input_data.model
-        self.data_batch_for_calib=self._get_example_input(input_data)
+        loader = getattr(input_data, 'calibration_dataloader', None)
+        if loader is None:
+            loader = input_data.train_dataloader
+        batches = iter(loader)
+        try:
+            batch = next(batches)
+        except StopIteration as exc:
+            raise ValueError('Quantization example loader is empty') from exc
+        features = batch[0] if isinstance(batch, (tuple, list)) else batch
+        self.data_batch_for_calib = features.detach().cpu()
         try:validate_quantization_request(source,self.data_batch_for_calib,self.quant_type,self.backend,self.dtype)
         except (ValueError,TypeError) as exc:
             self.quantization_result=QuantizationResult('not_applicable',self.quant_type,reason=str(exc))
             raise QuantizationError(self.quantization_result) from exc
         self.model_before=deepcopy(source)
         self.quant_model=deepcopy(source).cpu().eval()
+        # Replay the example in its original stream, including for single-use iterators.
+        if self.quant_type == 'qat' and loader is not input_data.train_dataloader:
+            return input_data.train_dataloader
+        return chain((batch,), batches)
 
-    def _prepare_model(self,input_data):
+    def _prepare_model(self, batches):
         if self.quant_type=='dynamic':return self.quant_model
         qconfig=(get_default_qat_qconfig(self.backend) if self.quant_type=='qat' else get_default_qconfig(self.backend))
         mapping=QConfigMapping().set_global(qconfig)
+        if not self.allow_conv:
+            for conv in (nn.Conv1d, nn.Conv2d, nn.Conv3d, nn.functional.conv1d,
+                         nn.functional.conv2d, nn.functional.conv3d):
+                mapping.set_object_type(conv, None)
         prepare=prepare_qat_fx if self.quant_type=='qat' else prepare_fx
         self.quant_model.train(self.quant_type=='qat')
         self.quant_model=prepare(self.quant_model,mapping,(self.data_batch_for_calib,))
         if self.quant_type=='static':
             with torch.no_grad():
-                loader=getattr(input_data,'calibration_dataloader',None)
-                if loader is None:loader=input_data.train_dataloader
-                for batch in loader:self.quant_model(batch[0].cpu() if isinstance(batch,(tuple,list)) else batch.cpu())
+                for batch in batches:self.quant_model(batch[0].cpu() if isinstance(batch,(tuple,list)) else batch.cpu())
         return self.quant_model
 
-    def _train_qat(self,input_data):
+    def _train_qat(self, input_data, first_epoch):
         epochs=self.qat_params.get('epochs',2)
         if isinstance(epochs,bool) or not isinstance(epochs,int) or epochs<=0:raise ValueError('QAT requires at least one training epoch')
         optimizer_name=self.qat_params.get('optimizer','adam')
@@ -98,8 +109,9 @@ class BaseQuantizer(BaseCompressionModel):
             criterion=criterion()
         steps=0
         self.quant_model.train()
-        for _ in range(epochs):
-            for features,target in input_data.train_dataloader:
+        for epoch in range(epochs):
+            batches = first_epoch if epoch == 0 else input_data.train_dataloader
+            for features,target in batches:
                 optimizer.zero_grad()
                 loss=criterion(self.quant_model(features.cpu()),target.cpu())
                 if loss.ndim!=0 or not torch.isfinite(loss):raise ValueError('QAT requires a finite scalar training loss')
@@ -109,13 +121,17 @@ class BaseQuantizer(BaseCompressionModel):
         return steps
 
     def fit(self,input_data):
-        self._init_model(input_data)
+        self._reset_fit_models()
+        self.quant_model = None
+        self.history = {'train_loss': [], 'val_loss': []}
+        self.quantization_result = QuantizationResult('not_started', self.quant_type)
         engine=torch.backends.quantized.engine
         steps=0
         try:
+            batches = self._init_model(input_data)
             torch.backends.quantized.engine=self.backend
-            self._prepare_model(input_data)
-            if self.quant_type=='qat':steps=self._train_qat(input_data)
+            self._prepare_model(batches)
+            if self.quant_type=='qat':steps=self._train_qat(input_data, batches)
             if self.quant_type=='dynamic':
                 candidate=quantize_dynamic(nn.Sequential(self.quant_model),{nn.Linear,nn.LSTM,nn.GRU,nn.RNN},dtype=self.dtype,inplace=False)
             else:
@@ -127,8 +143,10 @@ class BaseQuantizer(BaseCompressionModel):
             self.model_after=candidate
             self.quantization_result=QuantizationResult('completed',self.quant_type,candidate,training_steps=steps)
             return candidate
+        except QuantizationError:
+            raise
         except Exception as exc:
-            self.quantization_result=QuantizationResult('error',self.quant_type,reason=str(exc),training_steps=steps)
+            self.quantization_result=QuantizationResult('error',self.quant_type,reason=str(exc),training_steps=len(self.history['train_loss']))
             raise QuantizationError(self.quantization_result) from exc
         finally:torch.backends.quantized.engine=engine
 
