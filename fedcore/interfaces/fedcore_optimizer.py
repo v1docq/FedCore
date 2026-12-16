@@ -15,6 +15,7 @@ from golem.core.optimisers.opt_history_objects.individual import Individual
 from golem.core.optimisers.optimization_parameters import GraphRequirements
 from golem.core.optimisers.optimizer import GraphGenerationParams
 from golem.core.optimisers.populational_optimizer import _try_unfit_graph
+from golem.utilities.data_structures import ensure_wrapped_in_sequence
 from fedcore.interfaces.search_trace import SearchTrace, individual_record
 
 from fedcore.interfaces.fedcore_dispatcher import FedcoreDispatcher
@@ -36,6 +37,7 @@ class FedcoreEvoOptimizer(EvoGraphOptimizer):
                                               'mutation_strategy': 'params_mutation_strategy'},
                  *, compression_grammar_profile: bool = False):
         self.compression_grammar_profile = compression_grammar_profile
+        self._reproduction_batch_limit = None
         graph_optimizer_params = self._init_industrial_optimizer_params(graph_optimizer_params, optimisation_params)
         super().__init__(objective, initial_graphs, requirements,
                          graph_generation_params, graph_optimizer_params)
@@ -49,6 +51,29 @@ class FedcoreEvoOptimizer(EvoGraphOptimizer):
             n_jobs=requirements.n_jobs,
             graph_cleanup_fn=_try_unfit_graph,
             delegate_evaluator=graph_generation_params.remote_evaluator)
+
+    def limit_reproduction_batches(self, limit):
+        """Split mutation/evaluation without changing parent selection or generation replacement."""
+        self._reproduction_batch_limit = limit
+        self.reproducer.reproduce_uncontrolled = self._reproduce_in_chunks
+
+    def _reproduce_in_chunks(self, population, evaluator, pop_size=None):
+        reproducer = self.reproducer
+        parents = reproducer.selection(population, pop_size)
+        offspring = reproducer.crossover(parents)
+        end = len(offspring)
+        evaluated = []
+        while end:
+            limit = self._reproduction_batch_limit()
+            if limit <= 0:
+                break
+            start = max(0, end - limit)
+            # The dispatcher evaluates a batch in reverse order. Consume its suffix first.
+            chunk = ensure_wrapped_in_sequence(reproducer.mutation(offspring[start:end]))
+            if chunk:
+                evaluated.extend(evaluator(chunk))
+            end = start
+        return evaluated
 
     def _init_industrial_optimizer_params(self, graph_optimizer_params, optimisation_params):
         if getattr(self, 'compression_grammar_profile', False):
@@ -163,7 +188,8 @@ class FedcoreEvoOptimizer(EvoGraphOptimizer):
 
         return differences
 
-    def _extend_population(self, pop: PopulationT, target_pop_size: int, mutation_prob: list = None) -> PopulationT:
+    def _extend_population(self, pop: PopulationT, target_pop_size: int, mutation_prob: list = None,
+                           *, evaluator=None) -> PopulationT:
         verifier, new_population = self.graph_generation_params.verifier, list(pop)
         # redefine golem's individual verification rules excluding unnecessary checks
         if not getattr(self, 'compression_grammar_profile', False):
@@ -173,6 +199,8 @@ class FedcoreEvoOptimizer(EvoGraphOptimizer):
         pop_graphs = [ind.graph for ind in new_population]
         for _ in range(self.graph_generation_attempts):
             for _ in range(self.min_reproduce_attempt):
+                if evaluator is not None and self._reproduction_batch_limit() <= 0:
+                    return new_population
                 random_ind = choice(pop)
                 result = self.mutation(random_ind)
                 # GOLEM returns [] when mutation fails, and some versions return
@@ -183,6 +211,11 @@ class FedcoreEvoOptimizer(EvoGraphOptimizer):
                     if not isinstance(candidate, Individual):
                         continue
                     if candidate.graph not in pop_graphs and verifier(candidate.graph):
+                        if evaluator is not None:
+                            scored = evaluator([candidate])
+                            if not scored:
+                                continue
+                            candidate, = scored
                         new_population.append(candidate)
                         pop_graphs.append(candidate.graph)
                         added = True
@@ -253,8 +286,8 @@ class FedcoreEvoOptimizer(EvoGraphOptimizer):
         if is_population_too_small:
             if not getattr(self, 'compression_grammar_profile', False):
                 self.mutation.agent._probs = FEDCORE_MUTATION_STRATEGY['initial_population_diversity_strategy']
-            unique_population = self._extend_population(pop=unique_population,
-                                                        target_pop_size=self.min_pop_size)
+            unique_population = self._extend_population(pop=unique_population, target_pop_size=self.min_pop_size,
+                evaluator=evaluator if self._reproduction_batch_limit is not None else None)
             if not getattr(self, 'compression_grammar_profile', False):
                 self.mutation.agent._probs = self.optimisation_mutation_probs
             population = evaluator(unique_population)

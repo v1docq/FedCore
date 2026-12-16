@@ -194,3 +194,53 @@ def test_h1_nvml_timeout_cannot_block_the_supervisor_on_driver_cleanup(monkeypat
         sensor.pending.join(timeout=1.)
     sensor.close()
     assert shutdown == [True]
+
+
+def test_h2_retry_preserves_original_window_and_debits_twenty_three_charges(tmp_path):
+    from scripts import run_heterogeneous_local as runner
+
+    stage = "pareto_search_h2"
+    start = time.perf_counter()
+    original = dict(stage=stage, started_at=start, hard_deadline=start + runner.WINDOWS[stage],
+                    uuid="gpu", checkpoint="m0", pilot="pilot", data_root="data", exact_table="table",
+                    gpu_utilization_limit_pct=None, allow_background_gpu_contexts=True, gpu_observer="nvml",
+                    inputs={"pilot": "pilot-sha", "exact_table": "table-sha"})
+    journal = tmp_path / "work" / "101-E0" / "search.jsonl"
+    journal.parent.mkdir(parents=True)
+    (tmp_path / "plan.json").write_text(json.dumps(original), encoding="utf-8")
+    (journal.parent.parent / "supervisor.json").write_text(json.dumps(dict(status="failed", owned_gone=True,
+        failure="RuntimeError('Resource observation gap exceeded two seconds')", observation_gap_seconds=4.9)),
+        encoding="utf-8")
+    events = [dict(event="evaluation_started", attempt_id=id) for id in range(1, 24)]
+    events.extend(dict(event="evaluated", attempt_id=id) for id in range(1, 23))
+    journal.write_text("\n".join(json.dumps(item) for item in events), encoding="utf-8")
+
+    plan = dict(original, started_at=start + 100, inputs=original["inputs"].copy())
+    assert runner._prepare_h2_retry(plan, tmp_path) == original["hard_deadline"]
+    assert plan["started_at"] == start and plan["prior_paid_attempts"] == 23 and plan["paid_attempts_per_arm"] == 20
+    assert plan["inputs"]["retry_journal"] == runner.sha(journal)
+
+    with pytest.raises(ValueError, match="deadline and hardware policy"):
+        runner._prepare_h2_retry(dict(original, allow_background_gpu_contexts=False), tmp_path)
+
+
+def test_deadline_marker_retries_windows_file_contention_without_ignoring_the_deadline(monkeypatch):
+    from scripts import run_heterogeneous_local as runner
+
+    class Marker:
+        reads = 0
+
+        def read_text(self, *, encoding):
+            self.reads += 1
+            if self.reads < 2:
+                raise PermissionError("temporary lock")
+            return '{"deadline": 0}'
+
+        def is_file(self):
+            return True
+
+    marker = Marker()
+    monkeypatch.setattr(runner.time, "sleep", lambda seconds: None)
+    with pytest.raises(TimeoutError):
+        runner._check_deadline_marker(marker)
+    assert marker.reads == 2

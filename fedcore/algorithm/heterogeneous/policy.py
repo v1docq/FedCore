@@ -41,6 +41,17 @@ def _stage(index, remaining):
                                    (Action.GROUP, .10), (Action.BUDGET, .10)))
 
 
+def _phase_cutoffs(maximum, initial):
+    _limits(initial, maximum, initial)
+    remaining = maximum - initial
+    return initial + (3 * remaining + 9) // 10, initial + (7 * remaining + 9) // 10
+
+
+def paid_phase_boundaries(maximum, initial):
+    return tuple(sorted({boundary for boundary in _phase_cutoffs(maximum, initial)
+                         if initial < boundary < maximum}))
+
+
 def policy_for(arm, *, charged, maximum, initial=8):
     """E1 averages the exact discrete E2 schedule after the shared prefix."""
     if type(arm) is not SearchArm:
@@ -51,7 +62,7 @@ def policy_for(arm, *, charged, maximum, initial=8):
     remaining = maximum - initial
     if arm is SearchArm.STAGED:
         return _stage(min(max(charged - initial, 0), remaining - 1), remaining)
-    first, second = (3 * remaining + 9) // 10, (7 * remaining + 9) // 10
+    first, second = (boundary - initial for boundary in _phase_cutoffs(maximum, initial))
     counts = (first, second - first, remaining - second)
     stages = (_stage(0, remaining), _stage(first, remaining), _stage(second, remaining))
     means = tuple((action, math.fsum(count * dict(stage.weights)[action]
