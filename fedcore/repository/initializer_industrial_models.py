@@ -1,4 +1,9 @@
 import pathlib
+from concurrent.futures import CancelledError
+from contextlib import contextmanager, nullcontext
+from os import getpid
+from uuid import uuid4
+
 import fedot.core.repository.tasks as fedot_task
 import fedot.core.repository.metrics_repository as metrics_repository
 from fedot.api.api_utils.api_params_repository import ApiParamsRepository
@@ -85,7 +90,7 @@ FEDOT_METHOD_TO_REPLACE = {
 # Descriptors are captured before any explicit adaptation, preserving static methods.
 from copy import deepcopy
 from inspect import getattr_static
-from threading import RLock, get_ident
+from threading import Event, Lock, RLock, get_ident
 
 DEFAULT_METHODS = [getattr_static(owner, name) for owner, name in FEDOT_METHOD_TO_REPLACE]
 
@@ -94,6 +99,45 @@ class FedcoreModels:
     """Explicit reversible FEDOT adaptation. Nested scopes restore their exact parent state."""
     _lock = RLock()
     _stack = []
+    _process = uuid4()
+    _batch_lock = Lock()
+    _batches = {}
+
+    @classmethod
+    @contextmanager
+    def evaluation_batch(cls):
+        """Keep the caller's process-wide adaptation alive for all local tasks."""
+        with cls._lock, (nullcontext() if cls._stack else cls()):
+            batch = (getpid(), cls._process, uuid4())
+            with cls._batch_lock:
+                cls._batches[batch] = []
+            try:
+                yield batch
+            finally:
+                # A cancelled Dask future can still have a running worker thread.
+                # Stop admitting tasks before waiting for those already in flight.
+                with cls._batch_lock:
+                    running = cls._batches.pop(batch)
+                for finished in running:
+                    finished.wait()
+
+    @classmethod
+    @contextmanager
+    def evaluation_worker(cls, batch):
+        """Share only this dispatcher's scope, or install one in another process."""
+        if batch[:2] != (getpid(), cls._process):
+            with cls():
+                yield
+            return
+        finished = Event()
+        with cls._batch_lock:
+            if batch not in cls._batches:
+                raise CancelledError('FEDOT evaluation batch has ended')
+            cls._batches[batch].append(finished)
+        try:
+            yield
+        finally:
+            finished.set()
 
     def __init__(self):
         from importlib.resources import files

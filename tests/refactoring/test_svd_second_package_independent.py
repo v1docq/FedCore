@@ -565,7 +565,10 @@ def test_trusted_archive_cannot_escape_its_owning_directory(tmp_path):
         packet.checked_file(record, root=tmp_path / "trusted")
 
 
-def test_resource_violation_cannot_succeed_on_zero_exit_and_post_observer_follows_reap(tmp_path, monkeypatch):
+@pytest.mark.parametrize("fail_publication", [False, True])
+@pytest.mark.parametrize("monitor_fails", [False, True])
+def test_resource_violation_cannot_succeed_on_zero_exit_and_post_observer_follows_reap(
+        tmp_path, monkeypatch, fail_publication, monitor_fails):
     protocol, sessions = _comparison_fixture(tmp_path)
     protocol["admission"]["total_extra_wait_budget_seconds"] = 600.
     job = sessions[0]["job"]
@@ -573,6 +576,12 @@ def test_resource_violation_cannot_succeed_on_zero_exit_and_post_observer_follow
     ledger = {"attempts": [], "charged_seconds": 23., "admission_wait_seconds": 0.,
               "extra_noise_wait_seconds": 0., "new_training_updates": 0}
     events = []
+
+    class ProcessError(Exception):
+        pass
+
+    class AccessDenied(ProcessError):
+        pass
 
     class Process:
         pid = 919
@@ -595,6 +604,8 @@ def test_resource_violation_cannot_succeed_on_zero_exit_and_post_observer_follow
             return self.alive
 
         def memory_info(self):
+            if monitor_fails:
+                raise AccessDenied("memory observation denied")
             return SimpleNamespace(rss=13 * 1024 ** 3)
 
     process = Process()
@@ -622,23 +633,37 @@ def test_resource_violation_cannot_succeed_on_zero_exit_and_post_observer_follow
         assert duration == 2.2 and events[-1] == "reaped"
         events.append("drained")
 
-    class MissingProcess(Exception):
+    class MissingProcess(ProcessError):
         pass
 
-    fake_psutil = SimpleNamespace(Process=lambda _: process, NoSuchProcess=MissingProcess,
+    fake_psutil = SimpleNamespace(Process=lambda _: process, NoSuchProcess=MissingProcess, Error=ProcessError,
         virtual_memory=lambda: SimpleNamespace(available=32 * 1024 ** 3))
     monkeypatch.setitem(sys.modules, "psutil", fake_psutil)
     monkeypatch.setattr(packet, "wait_for_quiet", admit)
     monkeypatch.setattr(packet.subprocess, "Popen", spawn)
     monkeypatch.setattr(packet, "_terminate_owned", terminate)
     monkeypatch.setattr(packet.time, "sleep", drain)
-    result = packet.monitored_session(tmp_path, protocol, job, ledger)
-    assert result["status"] == "technical_failure"
+    if fail_publication:
+        save = packet.write_atomic_json
+
+        def write(path, value):
+            if path.name == "result.json":
+                raise OSError("simulated publication failure")
+            save(path, value)
+
+        monkeypatch.setattr(packet, "write_atomic_json", write)
+        with pytest.raises(OSError, match="publication failure"):
+            packet.monitored_session(tmp_path, protocol, job, ledger)
+    else:
+        result = packet.monitored_session(tmp_path, protocol, job, ledger)
+        assert result["status"] == "technical_failure"
     assert events == ["admitted", "spawned", "terminated", "reaped", "drained", "post_observed"]
     saved = packet.read_json(tmp_path / "ledger.json")
     resources = packet.read_json(tmp_path / "attempt/resources.json")
     assert resources["returncode"] == 0
-    assert resources["violation"] == "owned recursive RSS above12GiB"
+    expected = ("resource observation failed (AccessDenied): memory observation denied"
+                if monitor_fails else "owned recursive RSS above12GiB")
+    assert resources["violation"] == expected
     assert saved["charged_seconds"] == pytest.approx(23. + resources["elapsed_seconds"])
     assert len(saved["attempts"]) == process.waits == 1
     assert saved["attempts"][0]["status"] == "technical_failure"

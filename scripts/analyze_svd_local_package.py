@@ -48,6 +48,51 @@ def quality_row(checkpoint, baseline, dense):
     return row
 
 
+def validate_timing(plan, session):
+    job = session["job"]
+    is_cuda = job["device"].startswith("cuda")
+    if job["repeats"] != plan["individual_repeats"] or job["warmup"] != plan["warmup"]:
+        raise ValueError("Timing session uses a different repeat or warmup policy")
+    for field, raw_name in (("wall", "raw_synchronized_wall_ms"), ("full_path", "raw_full_path_ms"),
+                            ("cuda_event", "raw_cuda_event_ms")):
+        raw = session[raw_name]
+        if field == "cuda_event" and not is_cuda:
+            if raw or session[field] is not None:
+                raise ValueError("Unexpected CPU device measurements")
+            continue
+        if len(raw) != job["repeats"] or any(not math.isfinite(x) or x <= 0 for x in raw):
+            raise ValueError("Incomplete or invalid raw timing observations")
+        values = sorted(raw)
+        q = .95 * (len(values)-1)
+        lo, hi = math.floor(q), math.ceil(q)
+        p95 = values[lo] + (values[hi]-values[lo]) * (q-lo)
+        stats = {"p50_ms": statistics.median(values), "p95_ms": p95,
+                 "min_ms": values[0], "max_ms": values[-1], "calls": len(values)}
+        if any(not math.isclose(value, session[field][key], abs_tol=1e-12, rel_tol=1e-12)
+               for key, value in stats.items()):
+            raise ValueError("Timing summary differs from raw observations")
+    blocks = session["blocked_throughput"]
+    if (len(blocks) != plan["throughput_blocks"] or any(
+            row["calls"] != plan["calls_per_throughput_block"] or row["seconds"] <= 0
+            or not math.isclose(row["samples_per_second"], job["batch"] * row["calls"] / row["seconds"],
+                                abs_tol=1e-12, rel_tol=1e-12) for row in blocks)):
+        raise ValueError("Throughput differs from the raw block durations")
+
+
+def validate_curves(curves, plan):
+    names = ("conv2_svd", "conv2_weighted", "conv2_svd_linear16", "conv2_weighted_linear16", "dense")
+    expected = {(name, objective) for name in names for objective in ("ce", "ce_kl")}
+    if len(curves) != len(expected) or {(row["name"], row["objective"]) for row in curves} != expected:
+        raise ValueError("The complete pilot requires every name/objective recovery curve once")
+    for curve in curves:
+        training = curve["training"]
+        if ([row["update"] for row in curve["checkpoints"]] != plan["checkpoints"]
+                or training["training_steps"] != plan["student_updates_per_curve"]
+                or training["recovery_objective"]["teacher_forwards"] !=
+                   (plan["student_updates_per_curve"] if curve["objective"] == "ce_kl" else 0)):
+            raise ValueError("A recovery curve differs from the fixed work counts or checkpoints")
+
+
 def timing_analysis(sessions):
     grouped = {}
     for session in sessions:
@@ -123,11 +168,18 @@ def analyze(source, destination):
     recovery = read(source / "recovery.json")
     timing = read(source / "timing.json")
     ledger = read(source / "ledger.json")
-    planned_sessions = {job["session_id"] for job in protocol["timing_schedule"]}
+    planned_sessions = {job["session_id"]: job for job in protocol["timing_schedule"]}
     observed_sessions = [row["job"]["session_id"] for row in timing["sessions"]]
-    if len(observed_sessions) != 132 or len(set(observed_sessions)) != 132 or set(observed_sessions) != planned_sessions:
+    if len(observed_sessions) != 132 or len(set(observed_sessions)) != 132 or set(observed_sessions) != planned_sessions.keys():
         raise ValueError("The complete pilot requires all 132 predeclared sessions")
+    for row in timing["sessions"]:
+        job = row["job"]
+        if any(job.get(key) != value for key, value in planned_sessions[job["session_id"]].items()):
+            raise ValueError("Timing session differs from its declared job")
+        if row["status"] in ("succeeded", "invalid_noise"):
+            validate_timing(protocol["timing"], row)
     curves = recovery["curves"]
+    validate_curves(curves, protocol["recovery"])
     if len(curves) != 10 or recovery["student_updates"] != 4000 or recovery["teacher_forwards"] != 2000:
         raise ValueError("The complete pilot requires ten recovery curves and the fixed work counts")
     dense = {curve["objective"]: {row["update"]: row for row in curve["checkpoints"]}

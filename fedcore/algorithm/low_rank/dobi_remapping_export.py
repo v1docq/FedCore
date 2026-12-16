@@ -46,7 +46,7 @@ def _observe(objective, calibration, batch_size, callback):
             for start in range(0,len(calibration),batch_size):
                 captured.clear()
                 block = calibration[start:start+batch_size]
-                _finite(objective.model(block),"dense calibration output")
+                _finite(objective.model(block.clone()),"dense calibration output")
                 if captured != set(objective.layers):
                     raise NumericalDomainViolation("Dobi-SVD export did not observe every target")
                 hashes.append(_digest(block))
@@ -186,9 +186,9 @@ def finalize_remapped(objective, model, calibration, batch_size, *, tensor_byte_
         with torch.no_grad():
             for start in range(0,len(calibration),batch_size):
                 block = calibration[start:start+batch_size]
-                source = _finite(current(block),"source end-to-end output").double()
+                source = _finite(current(block.clone()),"source end-to-end output").double()
                 current = replace_modules_atomically(current,replacements)
-                decoded = _finite(current(block),"decoded end-to-end output").double()
+                decoded = _finite(current(block.clone()),"decoded end-to-end output").double()
                 current = replace_modules_atomically(current,objective.layers)
                 end_to_end["elements"] += source.numel()
                 end_to_end["squared_error"] += float(_finite((source-decoded).square(),"end-to-end squared error").sum())
