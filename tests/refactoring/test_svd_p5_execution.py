@@ -131,3 +131,31 @@ def test_checkpoint_refuses_nonfinite_state_unknown_descriptor_and_runtime_hook(
     with pytest.raises(ValueError):
         build_p5({'type': 'P5Architecture', 'architecture': 'subprocess',
                   'version': 1, 'config': {}, 'dtype': 'torch.float32'})
+
+
+def test_lrt_extra_output_buffer_rejected_on_save(tmp_path):
+    manager = CheckpointManager(str(tmp_path / 'registry'), auto_cleanup=False)
+    model = build_architecture(LRT()).model
+    model.output.register_buffer('extra', torch.ones(1))
+    with pytest.raises(CheckpointError, match='Invalid declared P5 architecture'):
+        manager.serialize_to_bytes(model)
+
+
+def test_lightformer_demo_encoder_can_see_future_targets():
+    from examples.low_rank_ann.p5_profiles import PackedEncoderDecoder, _validation_metrics
+
+    spec, options, (tokens, _) = cases()[2]
+    packed = PackedEncoderDecoder(build_architecture(spec, **options).model.eval())
+    changed = tokens.clone()
+    changed[:, 3:] = (changed[:, 3:] + 1) % 13
+    with torch.no_grad():
+        original = packed(torch.stack((tokens.flip(1), tokens), dim=1))
+        decoder_only = packed(torch.stack((tokens.flip(1), changed), dim=1))
+        both = packed(torch.stack((changed.flip(1), changed), dim=1))
+    torch.testing.assert_close(original[:, :3], decoder_only[:, :3])
+    assert not torch.allclose(original[:, :3], both[:, :3])
+    metrics = _validation_metrics(2.5, packed=True)
+    assert metrics['validation_next_token_ce'] is None
+    assert metrics['validation_full_target_reconstruction_ce'] == 2.5
+    assert metrics['encoder_input'] == 'full_reversed_target'
+    assert _validation_metrics(2.5, packed=False)['validation_next_token_ce'] == 2.5
