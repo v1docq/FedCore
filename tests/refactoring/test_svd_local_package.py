@@ -126,3 +126,65 @@ def test_runner_drop_last_budget_validation_retains_default_behavior():
                            drop_last=True,max_updates=2)
     result=runner.train_model(model,data,"classification",epochs=1,batch_size=4,learning_rate=.01,max_updates=2)
     assert result["training_steps"]==2
+
+
+def test_undersized_split_cannot_schedule_full_batches():
+    from types import SimpleNamespace
+
+    split = SimpleNamespace(x=torch.zeros(2, 1))
+    with pytest.raises(ProtocolError, match="complete batch"):
+        planned_batches(split, updates=1, batch_size=3)
+    assert planned_batches(split, updates=0, batch_size=3) == []
+
+
+def test_resume_requires_successful_controller_receipt(tmp_path):
+    from fedcore.experiments.svd_local_package import require_completed_attempt
+    from fedcore.experiments.svd_comparison import write_atomic_json
+
+    job = "cpu-model"
+    row = {"job_id": job, "attempt": 1, "returncode": 0, "violation": None}
+    path = tmp_path / "processes" / job / "attempt-1" / "resources.json"
+    path.parent.mkdir(parents=True)
+    write_atomic_json(tmp_path/"ledger.json", {"attempts": [row]})
+    for code, violation in ((0, "out of memory"), (1, None)):
+        write_atomic_json(path, dict(row, returncode=code, violation=violation))
+        with pytest.raises(ProtocolError, match="differs from the ledger"):
+            require_completed_attempt(tmp_path, job)
+    write_atomic_json(path, row)
+    require_completed_attempt(tmp_path, job)
+
+
+def test_analysis_rejects_altered_raw_timing_and_duplicate_recovery_curve():
+    from scripts.analyze_svd_local_package import validate_curves, validate_timing
+
+    plan = {"individual_repeats": 2, "warmup": 1, "throughput_blocks": 1, "calls_per_throughput_block": 2}
+    summary = {"p50_ms": 2., "p95_ms": 2.9, "min_ms": 1., "max_ms": 3., "calls": 2}
+    session = {"job": {"device": "cpu", "batch": 1, "repeats": 2, "warmup": 1}, "wall": summary,
+               "full_path": summary, "cuda_event": None, "raw_synchronized_wall_ms": [1., 3.],
+               "raw_full_path_ms": [1., 3.], "raw_cuda_event_ms": [],
+               "blocked_throughput": [{"calls": 2, "seconds": .1, "samples_per_second": 20.}]}
+    validate_timing(plan, session)
+    with pytest.raises(ValueError, match="differs from raw"):
+        validate_timing(plan, dict(session, raw_synchronized_wall_ms=[1., 4.]))
+    with pytest.raises(ValueError, match="every name/objective"):
+        validate_curves([{"name": "dense", "objective": "ce"}] * 10, {})
+
+
+def test_frozen_protocol_refuses_replaced_historical_run(tmp_path, monkeypatch):
+    from fedcore.experiments import svd_local_package as packet
+
+    historical = tmp_path / "historical"
+    run = historical / "cnn-seed-42" / "run.json"
+    run.parent.mkdir(parents=True)
+    run.write_bytes(b"first run")
+    asset = {"path": str(run), "sha256": packet.measurement.file_hash(run)}
+    protocol = {"source": {"sha256": "source"}, "input_files": {},
+                "historical": {"directory": str(historical), "run_sha256": asset["sha256"],
+                               "checkpoint": asset, "artifacts": {}}}
+    protocol["protocol_sha256"] = stable_hash(protocol)
+    packet.write_atomic_json(tmp_path/"protocol.json", protocol)
+    monkeypatch.setattr(packet, "source_manifest", lambda: protocol["source"])
+    assert packet.verify_protocol(tmp_path) == protocol
+    run.write_bytes(b"replacement")
+    with pytest.raises(ProtocolError, match="Frozen historical"):
+        packet.verify_protocol(tmp_path)

@@ -125,8 +125,9 @@ def test_latency_key_changes_for_hardware_threads_graph_and_full_input_shape(mon
     key = flar_latency_profile_key(model, "first", x, source_version="source")
     assert flar_latency_profile_key(model, "first", x[:, None], source_version="source") != key
     assert flar_latency_profile_key(model, "first", x, source_version="source", threads=2) != key
-    monkeypatch.setattr("fedcore.experiments.svd_profile_measurement.platform.processor", lambda: "another CPU")
-    assert flar_latency_profile_key(model, "first", x, source_version="source") != key
+    with monkeypatch.context() as patch:
+        patch.setattr("fedcore.experiments.svd_profile_measurement.platform.processor", lambda: "another CPU")
+        assert flar_latency_profile_key(model, "first", x, source_version="source") != key
     with torch.no_grad():
         model.first.weight[0, 0].add_(.1)
     assert flar_latency_profile_key(model, "first", x, source_version="source") != key

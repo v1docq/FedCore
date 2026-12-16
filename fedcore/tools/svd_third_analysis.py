@@ -171,7 +171,8 @@ def validate_provenance(result, result_path):
     post = resource.get("post_exit", {})
     if (resource.get("admission") != admission or resource.get("returncode") != 0
             or resource.get("violation") is not None or post.get("status") != "admitted"
-            or post.get("worker_exited") is not True):
+            or post.get("worker_exited") is not True
+            or type(post.get("worker_returncode")) is not int or post["worker_returncode"] != resource["returncode"]):
         raise ValueError("Successful result has failed resource/post-exit proof")
 
 
@@ -233,6 +234,8 @@ def analyze(root, destination):
                         "subject": record["unit"]["subject"], "block": record["unit"]["block"],
                         "order": "".join(record["unit"]["order"]), "metric": metric, "a_over_b": ratio,
                         "profile_eligible": valid})
+        if gates["pilot"] and "main" not in profile["stages"]:
+            raise ValueError("A passed pilot requires the corresponding main-stage outcome")
         profiles.append(profile)
     summaries = []
     keys = sorted({(r["device"], r["batch"], r["subject"], r["metric"]) for r in rows})
