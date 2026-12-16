@@ -53,6 +53,9 @@ class BaseQuantizer(BaseCompressionModel):
         self.dtype=params.get('dtype',torch.qint8)
         self.device=torch.device('cpu')
         self.qat_params=dict(params.get('qat_params') or {})
+        self.qconfig_mapping=params.get('qconfig_mapping')
+        self.stage_ledger=params.get('stage_ledger')
+        self.training_evidence={}
         self.history={'train_loss':[],'val_loss':[]}
         self.quantization_result=QuantizationResult('not_started',self.quant_type)
 
@@ -82,8 +85,11 @@ class BaseQuantizer(BaseCompressionModel):
     def _prepare_model(self, batches):
         if self.quant_type=='dynamic':return self.quant_model
         qconfig=(get_default_qat_qconfig(self.backend) if self.quant_type=='qat' else get_default_qconfig(self.backend))
-        mapping=QConfigMapping().set_global(qconfig)
+        mapping=self.qconfig_mapping if self.qconfig_mapping is not None else QConfigMapping().set_global(qconfig)
+        if not isinstance(mapping,QConfigMapping):raise ValueError('qconfig_mapping must be QConfigMapping')
         if not self.allow_conv:
+            if self.qconfig_mapping is not None:
+                mapping = deepcopy(mapping)
             for conv in (nn.Conv1d, nn.Conv2d, nn.Conv3d, nn.functional.conv1d,
                          nn.functional.conv2d, nn.functional.conv3d):
                 mapping.set_object_type(conv, None)
@@ -108,21 +114,35 @@ class BaseQuantizer(BaseCompressionModel):
             if criterion is None:raise ValueError('Unsupported QAT criterion')
             criterion=criterion()
         steps=0
+        max_steps=self.qat_params.get('max_steps')
+        if max_steps is not None and (type(max_steps) is not int or max_steps<1):raise ValueError('Positive max_steps required')
+        before={name:p.detach().clone() for name,p in self.quant_model.named_parameters() if p.requires_grad}
         self.quant_model.train()
         for epoch in range(epochs):
             batches = first_epoch if epoch == 0 else input_data.train_dataloader
             for features,target in batches:
+                if max_steps is not None and steps>=max_steps:break
+                if self.stage_ledger is not None:self.stage_ledger.checkpoint('qat_train',training_steps=1)
                 optimizer.zero_grad()
-                loss=criterion(self.quant_model(features.cpu()),target.cpu())
+                prediction, target = self.quant_model(features.cpu()), target.cpu()
+                if isinstance(criterion, nn.MSELoss) and prediction.shape != target.shape:
+                    raise ValueError('MSE prediction and target shapes must match')
+                loss = criterion(prediction, target)
                 if loss.ndim!=0 or not torch.isfinite(loss):raise ValueError('QAT requires a finite scalar training loss')
                 loss.backward();optimizer.step();steps+=1
                 self.history['train_loss'].append(float(loss.detach()))
+            if max_steps is not None and steps>=max_steps:break
         if steps==0:raise ValueError('QAT training loader is empty')
+        self.training_evidence={'training_steps':steps,'changed_parameters':tuple(name for name,p in self.quant_model.named_parameters()
+            if name in before and not torch.equal(p.detach(),before[name])),
+            'parameter_delta_squared':sum(float((p.detach()-before[name]).double().square().sum())
+                for name,p in self.quant_model.named_parameters() if name in before)}
         return steps
 
     def fit(self,input_data):
         self._reset_fit_models()
         self.quant_model = None
+        self.training_evidence = {}
         self.history = {'train_loss': [], 'val_loss': []}
         self.quantization_result = QuantizationResult('not_started', self.quant_type)
         engine=torch.backends.quantized.engine
