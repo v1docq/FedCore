@@ -14,6 +14,8 @@
 
 ## Восстановление проекта и сборка
 
+В узкой ветке снимок `data.json` берётся из [архивной ревизии `988aa11`](https://github.com/v1docq/FedCore/blob/988aa1100aa1e6f0101003872e06ef39d458a133/docs/svd_compression/infographic-source/data.json). Извлеките его через `git archive` по этому пути, сохранив байты. SHA-256 указан в `build-provenance.json`.
+
 Требуются уже установленный плагин Data Analytics версии 1.0.11 и комплектный Node.js Codex. Загрузка пакетов и установка зависимостей не нужны. Команды выполняются из корня репозитория в PowerShell; `$app` должен указывать на новый каталог.
 
 ```powershell
