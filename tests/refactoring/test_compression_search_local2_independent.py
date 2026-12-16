@@ -356,7 +356,7 @@ class TestJsonReadingWithoutWorkers(unittest.TestCase):
 
 class TestParentWatchdogWithoutWorkers(unittest.TestCase):
     def test_status_monitor_failure_kills_owned_processes_and_saves_resources(self):
-        for failure in ("permission", "decode", "other-os"):
+        for failure in ("permission", "decode", "other-os", "rss"):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory(dir=ROOT) as temporary:
                 output = Path(temporary)
                 (output/"jobs").mkdir()
@@ -375,7 +375,8 @@ class TestParentWatchdogWithoutWorkers(unittest.TestCase):
                 child = SimpleNamespace(is_running=lambda: True,
                     memory_info=lambda: SimpleNamespace(rss=64), kill=lambda: killed.append("child"))
                 owned = SimpleNamespace(children=lambda recursive: [child], is_running=lambda: True,
-                    memory_info=lambda: SimpleNamespace(rss=128), kill=kill_worker)
+                    memory_info=lambda: SimpleNamespace(rss=9*1024**3 if failure == "rss" else 128),
+                    kill=kill_worker)
                 fake_psutil = SimpleNamespace(Process=lambda pid: owned,
                     virtual_memory=lambda: SimpleNamespace(available=8*1024**3),
                     NoSuchProcess=type("NoSuchProcess", (Exception,), {}),
@@ -386,7 +387,8 @@ class TestParentWatchdogWithoutWorkers(unittest.TestCase):
                     telemetry = bytearray(64)
                     struct.pack_into("<QQdd", telemetry, 0, 1, 0, 100., 0.)
                     (directory/"svd-telemetry.bin").write_bytes(telemetry)
-                    text = '{"active":' if failure == "decode" else '{"active":true,"hard_deadline":120}'
+                    text = '{"active":' if failure == "decode" else json.dumps(
+                        {"active": True, "hard_deadline": 99 if failure == "rss" else 120})
                     (directory/"active-request.json").write_text(text, encoding="utf-8")
                     return process
                 values = _load_pure("fedcore/experiments/compression_search_local2.py",
@@ -408,11 +410,12 @@ class TestParentWatchdogWithoutWorkers(unittest.TestCase):
                 with patch.dict(sys.modules, {"psutil": fake_psutil}), patch.object(Path, "read_text", read_text):
                     result = values["run_job"](output, dict(job="matrix-8", kind="matrix", n=8,
                         hard_seconds=20), protocol, 0., 999.)
-                self.assertEqual((result["status"], result["stop"], result["returncode"]),
-                                 ("failed", "status_monitor_io_failed", -9))
+                stop = "rss_limit" if failure == "rss" else "status_monitor_io_failed"
+                self.assertEqual((result["status"], result["stop"], result["returncode"]), ("failed", stop, -9))
                 self.assertEqual(killed, ["child", "worker"])
-                self.assertIn({"permission": "PermissionError", "decode": "JSONDecodeError",
-                               "other-os": "OSError"}[failure], result["error"])
+                if failure != "rss":
+                    self.assertIn({"permission": "PermissionError", "decode": "JSONDecodeError",
+                                   "other-os": "OSError"}[failure], result["error"])
                 self.assertEqual((result["svd_telemetry"]["started"], result["svd_telemetry"]["completed"]), (1, 0))
                 self.assertEqual(len((output/"matrix-attempts.jsonl").read_text().splitlines()), 1)
                 saved = json.loads((output/"jobs"/"matrix-8"/"resources.json").read_text(encoding="utf-8"))
@@ -421,7 +424,7 @@ class TestParentWatchdogWithoutWorkers(unittest.TestCase):
                     self.assertGreater(len(status_reads), 1)
                     self.assertAlmostEqual(state.now, .5)
                 else:
-                    self.assertEqual(len(status_reads), 1)
+                    self.assertEqual(len(status_reads), 0 if failure == "rss" else 1)
                     self.assertEqual(state.sleeps, [])
 
     def test_killed_native_call_keeps_the_charge_and_its_started_telemetry(self):
