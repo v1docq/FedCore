@@ -55,6 +55,8 @@ def prepare_quantization_catalogue(model, alternatives, *, calibration=None,
     try:
         inventory = capture_inventory(model)
         source = source_identity(model)
+        calibration_ref = calibration_identity(calibration)
+        calibration_fingerprint = calibration_ref.fingerprint if calibration_ref else None
         paths = module_paths(model)
         if calibration is not None:
             from .observation import observe_operator_rows
@@ -79,7 +81,7 @@ def prepare_quantization_catalogue(model, alternatives, *, calibration=None,
                 result = compress_quantization_graph(model,request,calibration=calibration,ledger=ledger)
                 if type(result) is not ExportVerifiedArtifact:return result
                 layer = module_paths(result.model)[path]
-                option_id = fingerprint(spec)
+                option_id = fingerprint((source, calibration_fingerprint, path, spec))
                 local_inventory = capture_inventory(layer,prefix=aliases[0]+":"+option_id)
                 cost = inventory_cost(local_inventory,"bytes")
                 retained_bytes += cost
@@ -108,9 +110,8 @@ def prepare_quantization_catalogue(model, alternatives, *, calibration=None,
             tables.append(CandidateTable(aliases[0] or "model",tuple(options),aliases))
         fixed = tuple(StorageCost(storage.storage_id,storage.nbytes,1,"physical_bytes") for storage in inventory
             if not any(view.path in target_names for view in storage.views))
-        calibration_ref = calibration_identity(calibration)
         return QuantizationCatalogue(tuple(tables),tuple(entries),fixed,source,
-            calibration_ref.fingerprint if calibration_ref else None,max_peak_bytes,
+            calibration_fingerprint,max_peak_bytes,
             {"built_options":len(entries),"cumulative_option_bytes":retained_bytes,
              "build_seconds":time.perf_counter()-started,"objective":"additive_frozen_snapshot_surrogate",
              "local_units":"output_squared_error" if calibration is not None else "weight_frobenius_squared"})
@@ -138,12 +139,17 @@ def assess_quantization_selection(model,catalogue,selection,*,calibration=None,e
     ref = calibration_identity(calibration)
     if (ref.fingerprint if ref else None) != catalogue.calibration_fingerprint:
         return StructuralInvalid((Violation("StaleCalibration","calibration","Calibration rows/order changed"),))
+    tables = {table.table_id: table.options for table in catalogue.tables}
+    if len(selection.selected) != len(tables) or {item.table_id for item in selection.selected} != tables.keys():
+        return StructuralInvalid((Violation("UnknownSelection","selection","Choose one option per catalogue table"),))
     recipes = []
     for item in selection.selected:
         matches = [entry for entry in catalogue.entries if (entry.aliases[0] or "model") == item.table_id and entry.option_id == item.option.option_id]
-        if len(matches) != 1:
+        if len(matches) != 1 or item.option not in tables[item.table_id]:
             return StructuralInvalid((Violation("UnknownSelection","selection","Selection does not belong to this catalogue"),))
         recipes.append(matches[0].recipe)
+    if selection.objective_score != math.fsum(item.option.score for item in selection.selected):
+        return StructuralInvalid((Violation("UnknownSelection","selection","Score does not match the selected options"),))
     artifact = compress_quantization_graph(model,QuantizationGraphRequest(tuple(recipes),
         max_storage_bytes=selection.total_cost,max_peak_bytes=catalogue.max_peak_bytes),calibration=calibration,ledger=ledger)
     if type(artifact) is not ExportVerifiedArtifact:return artifact
