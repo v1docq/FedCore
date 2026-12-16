@@ -53,7 +53,8 @@ def evaluation_loader(data, split='val'):
 
 def _to_device(value, device):
     if isinstance(value, torch.Tensor):
-        return value.to(device)
+        # A CPU transfer may otherwise return the loader's tensor by reference.
+        return value.to(device, copy=True)
     if isinstance(value, dict):
         return {k: _to_device(v, device) for k, v in value.items()}
     if isinstance(value, (tuple, list)):
@@ -110,7 +111,14 @@ def predict_modules(models, data, split='val'):
             {name: torch.cat(parts) for name, parts in predictions.items()})
 
 
-def predict_module(model, data, split='val'):
+def predict_module(model, data, split='val', output_mode='raw'):
     ids, targets, predictions = predict_modules({'model': model}, data, split)
-    return OutputData(idx=ids.numpy(), task=data.task, predict=predictions['model'],
+    values = predictions['model']
+    if data.task.task_type.name == 'classification' and output_mode != 'raw':
+        if values.ndim == 1 or (values.ndim == 2 and values.shape[1] == 1):
+            logits = values.reshape(-1)
+            values = (logits >= 0).long() if output_mode == 'labels' else logits.sigmoid()
+        else:
+            values = values.argmax(dim=-1) if output_mode == 'labels' else values.softmax(dim=-1)
+    return OutputData(idx=ids.numpy(), task=data.task, predict=values,
                       target=targets, data_type=DataTypesEnum.table)
