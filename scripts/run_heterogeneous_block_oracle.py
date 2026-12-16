@@ -139,6 +139,12 @@ def monitor_owned_child(child, tree, *, work_deadline, hard_deadline, rss_limit=
                 # A descendant may exit between the RSS snapshot and poll.
                 # Only a fresh lifetime check can classify an orphan here.
                 _, remaining = tree.known_gone()
+                if (result == 0 and any(pid != child.pid for pid in remaining)
+                        and clock() + POLL_SECONDS < work_deadline):
+                    # A redirector can report success before its last child disappears.
+                    sleep(POLL_SECONDS)
+                    if clock() < work_deadline:
+                        _, remaining = tree.known_gone()
                 if any(pid != child.pid for pid in remaining):
                     reason = "launcher_exited_with_live_descendants"
                 break
