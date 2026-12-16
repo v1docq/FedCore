@@ -1,9 +1,20 @@
 """Pareto dominance: no worse in every objective and better in at least one."""
-import torch
+
+
+def nondominated_indices(vectors, *, maximize):
+    """Compare already validated finite vectors exactly, preserving ties and input order."""
+    # Sign changes keep arbitrarily large integer byte counts exact.
+    ordered = [tuple(-value if higher else value for value, higher in zip(row, maximize))
+               for row in vectors]
+    return tuple(index for index, row in enumerate(ordered)
+                 if not any(other != row and all(a <= b for a, b in zip(other, row))
+                            for other in ordered))
 
 
 class ParetoMetrics:
     def pareto_metric_list(self,costs,maximise=True):
+        import torch
+
         values=torch.as_tensor(costs)
         if values.numel()==0:
             return torch.zeros(values.shape[0] if values.ndim else 0,dtype=torch.bool,device=values.device)

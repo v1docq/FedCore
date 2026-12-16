@@ -32,7 +32,7 @@ from fedcore.algorithm.heterogeneous.cv import (
 from fedcore.algorithm.heterogeneous.protocol import ExperimentProtocol
 from fedcore.algorithm.heterogeneous.search import common_initial, run_search
 from fedcore.algorithm.heterogeneous.selection import (
-    IncompleteSearch, NoFeasibleFinalist, SelectedFinalist, select_finalist)
+    IncompleteSearch, NoFeasibleFinalist, SelectedFinalist, select_finalist, selection_archive)
 from fedcore.algorithm.low_rank.compression_graph import RuntimeOptions
 from fedcore.algorithm.low_rank.grammar_execution import ResourceFailure
 from fedcore.algorithm.low_rank.grammar_search import GrammarFitness, GrammarSearchConfig
@@ -600,10 +600,13 @@ def run_series(data, output_root, *, config, started_at, effects=None, hardware_
                 row = dict(status="complete" if type(selection) is not IncompleteSearch else "incomplete",
                     selection_type=type(selection).__name__, selection=asdict(selection), prefix_fingerprint=prefix_hash,
                     tape_fingerprint=fingerprint(tape), charged=result["charged_evaluations"])
+                if type(selection) is not IncompleteSearch:
+                    archive = selection_archive(result)
+                    row["selection_archive_source"] = archive.source
                 if type(selection) is SelectedFinalist:
                     genotype = genotype_from_payload(selection.genotype, space)
                     workflow = compile_genotype(genotype, space)
-                    matching = [point for point in result["finite_archive"]
+                    matching = [point for point in archive.rows
                         if point.get("canonical_attempt_key", point.get("workflow_fingerprint")) == selection.identity]
                     if len(matching) != 1 or matching[0].get("workflow_fingerprint") != workflow.fingerprint:
                         raise SeriesError("Canonical selection and executable workflow identity disagree")

@@ -21,6 +21,18 @@ class Operation(str, Enum):
     PTQ = "post_recovery_current_candidate_ptq"
 
 
+@dataclass(frozen=True)
+class DeploymentFiles:
+    """Content and size of the mandatory files in a checked deployment."""
+
+    manifest_path: str
+    backend: str
+    manifest_sha256: str
+    model_sha256: str
+    package_bytes: int
+    onnx_bytes: int | None
+
+
 def payload(value):
     if isinstance(value, Enum):
         return value.value

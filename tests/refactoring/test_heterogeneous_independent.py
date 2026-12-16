@@ -98,6 +98,19 @@ def test_attempt_identity_and_workflow_identity_remain_distinct(charge_before_co
         assert all("canonical_attempt_key" not in row for row in result["finite_archive"])
 
 
+def test_report_archive_applies_quality_before_dominance_with_legacy_fitness_unchanged():
+    def compile_candidate(choice, _space):
+        return SimpleNamespace(fingerprint=f"workflow-{choice}", choice=choice)
+
+    def evaluate(workflow):
+        return GrammarFitness(.10, 20, False) if workflow.choice == 0 else GrammarFitness(.20, 40, True)
+
+    result = _search(_adapter(compile_candidate), evaluate)
+    assert [row["workflow_fingerprint"] for row in result["finite_archive"]] == ["workflow-0"]
+    assert [row["workflow_fingerprint"] for row in result["report_archive"]] == ["workflow-1"]
+    assert result["charged_evaluations"] == 2
+
+
 def test_compile_exception_is_charged_cached_and_cannot_hide_a_valid_neighbor():
     """A repeated failed plan is one paid failure; a distinct plan can still succeed."""
     compiled, evaluated = [], []

@@ -15,6 +15,7 @@ import math
 import random
 import time
 
+from fedcore.metrics.pareto import nondominated_indices
 from .compression_grammar import (CompressionGenotype, GrammarSpace, MutationKind,
     compile_genotype, crossover_genotypes, generate_genotype, genotype_payload,
     mutate_genotype, normalize_genotype, validate_grammar_space)
@@ -412,7 +413,7 @@ def run_grammar_search(space, config, evaluate, *, fitness_context, initial_geno
             observations[identity] = observation
             measured_genotypes[identity] = genotype
             evaluation_ended = time.perf_counter()
-            if not strict_deadline or evaluation_ended <= deadline:
+            if evaluation_ended <= deadline:
                 deadline_eligible.add(identity)
             emit("evaluated", **identity_metadata(identity), proposal_id=number,
                 canonical_solution_id=solution_id, attempt_id=attempt,
@@ -526,10 +527,20 @@ def run_grammar_search(space, config, evaluate, *, fitness_context, initial_geno
         reason = "All charged proposals failed before obtaining finite heldout fitness"
     # This is a reporting archive of observed finite fitness, including when a
     # budget interrupts GOLEM mid-generation. It is not another search loop.
-    archive = [(identity, observation) for identity, observation in finite if not any(
-        other.quality <= observation.quality and other.cost <= observation.cost
-        and (other.quality < observation.quality or other.cost < observation.cost)
-        for _, other in finite)]
+    def front(rows):
+        indices = nondominated_indices(((obs.quality, obs.cost) for _, obs in rows), maximize=(False, False))
+        return [rows[index] for index in indices]
+
+    def archive_rows(rows):
+        return [{**identity_metadata(identity), "quality": observation.quality,
+                 "cost": observation.cost, "quality_accepted": observation.quality_accepted,
+                 "genotype": adapter.payload(measured_genotypes[identity])}
+                for identity, observation in rows]
+
+    archive = front(finite)
+    eligible = [(identity, obs) for identity, obs in finite
+                if obs.quality_accepted and identity in deadline_eligible]
+    report_archive = archive if len(eligible) == len(finite) else front(eligible)
     best = [measured_genotypes[identity] for identity, _ in archive]
     # A failed trace sink cannot be called again, but the in-memory terminal
     # record still preserves the typed failure and final counters.
@@ -548,7 +559,7 @@ def run_grammar_search(space, config, evaluate, *, fitness_context, initial_geno
     try:check_context()
     except _ContextInvalidStop:
         status,stop_reason,reason='failed','context_invalidated',str(context_failure)
-        best,archive=[],[]
+        best, archive, report_archive = [], [], []
         trace[-1].update(status=status,stop_reason=stop_reason,failure_details=asdict(context_failure))
     return {"status": status, "reason": reason, "engine": "FedcoreEvoOptimizer",
         "domain": adapter.domain, "fitness_context": fitness_context,
@@ -558,9 +569,8 @@ def run_grammar_search(space, config, evaluate, *, fitness_context, initial_geno
         "component_reads": component_reads, "cache_entries": len(observations),
         "trace_failure": asdict(trace_failure) if trace_failure is not None else None,
         "context_failure": asdict(context_failure) if context_failure is not None else None,
-        "finite_archive": [{**identity_metadata(identity), "quality": observation.quality,
-            "cost": observation.cost, "quality_accepted": observation.quality_accepted,
-            "genotype": adapter.payload(measured_genotypes[identity])} for identity, observation in archive],
+        "finite_archive": archive_rows(archive),
+        "report_archive": archive_rows(report_archive),
         "best_role": "nondominated among evaluated finite fitness; quality acceptance is reported separately",
         "stop_reason": stop_reason, "wall_seconds": time.perf_counter() - started,
         "started_at": started, "ended_at": time.perf_counter(), "absolute_deadline": deadline,

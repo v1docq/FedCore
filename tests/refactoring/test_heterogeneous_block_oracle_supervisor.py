@@ -86,6 +86,78 @@ def test_normal_exit_between_sample_and_poll_uses_fresh_descendant_lifetimes():
     assert result["known_owned_tree_gone"] and processes.signals == []
 
 
+@pytest.mark.parametrize("exits_on_next_poll,work_deadline,expected_reason,expected_signals", [
+    (True, 4., "worker_exited", []),
+    (False, 4., "launcher_exited_with_live_descendants", [22]),
+    (True, 1.025, "launcher_exited_with_live_descendants", [22]),
+])
+def test_successful_launcher_exit_confirms_descendants_on_one_more_poll(
+        exits_on_next_poll, work_deadline, expected_reason, expected_signals):
+    processes = FakeProcesses()
+
+    class ExitedLauncher(FakeChild):
+        def poll(self):
+            self.processes.rows[self.pid]["alive"] = False
+            return 0
+
+    child = ExitedLauncher(processes)
+    tree = supervisor.OwnedCpuTree(child, processes)
+    now = [1.]
+
+    def sleep(seconds):
+        now[0] += seconds
+        if exits_on_next_poll:
+            processes.rows[22]["alive"] = False
+
+    result = supervisor.monitor_owned_child(child, tree, work_deadline=work_deadline, hard_deadline=5.,
+        clock=lambda: now[0], sleep=sleep)
+    assert result["reason"] == expected_reason
+    assert result["known_owned_tree_gone"] and processes.signals == expected_signals
+
+
+@pytest.mark.parametrize("already_captured,child_survives,new_birth", [
+    (True, True, None), (False, False, None), (False, True, None), (True, False, 99.),
+])
+def test_parent_exit_during_descendant_sample_does_not_acquire_an_unverified_child(
+        already_captured, child_survives, new_birth, monkeypatch):
+    processes = FakeProcesses()
+    tree = supervisor.OwnedCpuTree(FakeChild(processes), processes)
+    if already_captured:
+        tree.capture()
+    if new_birth is not None:
+        processes.rows[22]["birth"] = new_birth
+    original_process = processes.Process
+
+    def process(pid):
+        observed = original_process(pid)
+        if pid == 22:
+            def parent_exits():
+                processes.rows[11]["alive"] = False
+                processes.rows[22].update(alive=child_survives, parent=1)
+                return 11
+            observed.ppid = parent_exits
+        return observed
+
+    monkeypatch.setattr(processes, "Process", process)
+    if new_birth is not None:
+        with pytest.raises(RuntimeError, match="descendant birth changed"):
+            tree.capture()
+        assert tree.reused == {22}
+        assert tree.owned[22][0] == 2.
+        tree.kill()
+        assert processes.signals == []
+    elif not already_captured and child_survives:
+        with pytest.raises(RuntimeError, match="parent exited during descendant acquisition"):
+            tree.capture()
+        assert set(tree.owned) == {11}
+        assert tree.kill() == []
+    elif already_captured:
+        assert tree.capture() == (30_000_000, (22,))
+    else:
+        assert tree.capture() == (0, ())
+        assert set(tree.owned) == {11}
+
+
 @pytest.mark.parametrize("limit,deadline,reason", [(100_000_000, 1., "deadline"), (20_000_000, 10., "RSS_limit")])
 def test_limit_or_timeout_cleans_captured_child_before_launcher(limit, deadline, reason):
     processes = FakeProcesses(); child = FakeChild(processes)
@@ -163,7 +235,7 @@ def test_native_short_cpu_redirector_child_is_measured_and_reaped():
     tree = supervisor.OwnedCpuTree(child, psutil)
     result = supervisor.monitor_owned_child(child, tree, work_deadline=started + 4.,
         hard_deadline=started + 5., rss_limit=64 * 1024**2)
-    assert result["returncode"] == 0 and result["reason"] == "worker_exited"
+    assert result["returncode"] == 0 and result["reason"] == "worker_exited", result
     assert len(result["owned_processes"]) >= 2
     assert 12 * 1024**2 <= result["peak_RSS_bytes"] <= 64 * 1024**2
     assert result["known_owned_tree_gone"]

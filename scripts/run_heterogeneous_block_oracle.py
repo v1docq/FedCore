@@ -63,16 +63,19 @@ class OwnedCpuTree:
                         continue
                 # Do not acquire descendants from a reused parent PID.
                 parent = self._live(pid, birth)
-                if parent is None:
-                    if candidates:
-                        raise RuntimeError("Captured parent exited during descendant acquisition")
-                    continue
                 for child_pid, child_birth in candidates:
-                    if child_pid in self.owned and self.owned[child_pid][0] != child_birth:
+                    known = self.owned.get(child_pid)
+                    if known is not None and known[0] != child_birth:
                         self.reused.add(child_pid)
                         raise RuntimeError("Captured CPU descendant birth changed: " + str(child_pid))
+                    if parent is None:
+                        if known is None and self._live(child_pid, child_birth) is not None:
+                            raise RuntimeError("Captured parent exited during descendant acquisition")
+                        continue
                     self.owned.setdefault(child_pid, (child_birth, depth + 1))
                     pending.append(child_pid)
+                if parent is None:
+                    continue
                 memory = parent.memory_info().rss
                 if self._live(pid, birth) is not None:
                     rss += memory
@@ -136,6 +139,12 @@ def monitor_owned_child(child, tree, *, work_deadline, hard_deadline, rss_limit=
                 # A descendant may exit between the RSS snapshot and poll.
                 # Only a fresh lifetime check can classify an orphan here.
                 _, remaining = tree.known_gone()
+                if (result == 0 and any(pid != child.pid for pid in remaining)
+                        and clock() + POLL_SECONDS < work_deadline):
+                    # A redirector can report success before its last child disappears.
+                    sleep(POLL_SECONDS)
+                    if clock() < work_deadline:
+                        _, remaining = tree.known_gone()
                 if any(pid != child.pid for pid in remaining):
                     reason = "launcher_exited_with_live_descendants"
                 break

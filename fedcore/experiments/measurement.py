@@ -51,6 +51,29 @@ def _percentile(values, quantile):
     return values[low] + (values[high] - values[low]) * (position - low)
 
 
+def request_quantiles_ms(samples):
+    """Linear-interpolation quantiles of individual measured request intervals."""
+    return {"p50": _percentile(samples, .50), "p95": _percentile(samples, .95)}
+
+
+def measure_inference_block(call, *, calls, batch_size, clock_ns=time.perf_counter_ns, synchronize=None):
+    """One elapsed interval around a fixed block of serial inference requests."""
+    if type(calls) is not int or calls < 1 or type(batch_size) is not int or batch_size < 1:
+        raise ValueError("A throughput block requires positive integer calls and batch size")
+    if synchronize is not None:
+        synchronize()
+    start = clock_ns()
+    for _ in range(calls):
+        call()
+    if synchronize is not None:
+        synchronize()
+    seconds = (clock_ns() - start) / 1e9
+    if seconds <= 0 or not math.isfinite(seconds):
+        raise ValueError("A throughput block requires a positive finite duration")
+    return dict(calls=calls, batch_size=batch_size, seconds=seconds,
+                samples_per_second=batch_size * calls / seconds)
+
+
 def _rss():
     try:
         import psutil
