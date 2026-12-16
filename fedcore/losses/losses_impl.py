@@ -26,7 +26,9 @@ def alpha_divergence(teacher_logits,student_logits,alpha,reduction='none',clip=1
     if not torch.isfinite(a).all() or ((a<0)|(a>1)).any():
         raise ValueError('alpha must be finite and in [0,1]')
     a = torch.broadcast_to(a,p.shape[:-1])
-    safe_a = a.clamp(1e-4,1-1e-4)
+    # Only the endpoints use the KL branches. Keep their unused denominator
+    # finite without moving any interior alpha or truncating its gradient.
+    safe_a = torch.where((a == 0) | (a == 1), .5, a)
     log_mass = torch.logsumexp((1-safe_a[...,None])*q + safe_a[...,None]*p,dim=-1).clamp(max=0)
     middle = -torch.expm1(log_mass)/(safe_a*(1-safe_a))
     forward = (q.exp()*(q-p)).sum(-1)
