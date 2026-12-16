@@ -20,6 +20,8 @@
 
 ## Воспроизведение
 
+Команда демонстрации использует скрипт из следующей части P2. [PR №183](https://github.com/v1docq/FedCore/pull/183)
+
 ```powershell
 python -m pytest -q tests/refactoring tests/petra tests/unit/algorithm/low_rank tests/unit/low_rank/test_statistical_profiles.py tests/unit/low_rank/test_statistical_collectors.py
 python -m pytest -q tests/refactoring/test_core_packaging.py

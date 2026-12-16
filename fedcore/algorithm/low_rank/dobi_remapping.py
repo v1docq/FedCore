@@ -62,6 +62,38 @@ def _encode(block, axis, scale_dtype, compute_dtype):
     return codes.contiguous(), scale.contiguous()
 
 
+def _component_layout(in_features, out_features, rank, bias, tail_dtype, scale_dtype,
+                      compute_dtype, bias_dtype):
+    """Derive the checkpoint layout without allocating tensors."""
+    if (any(type(v) is not int or v < 1 for v in (in_features, out_features, rank))
+            or rank > min(in_features, out_features) or type(bias) is not bool
+            or tail_dtype not in _TAIL_DTYPES or scale_dtype not in _CORE_DTYPES
+            or compute_dtype not in _CORE_DTYPES or bias_dtype not in _CORE_DTYPES):
+        raise ValueError("Invalid RemappedLinear dimensions or explicit precision")
+    short = min(in_features, out_features)
+    tail = (out_features - short, rank) if out_features >= in_features else (rank, in_features - short)
+    fields = {"left_codes": ((short, rank), torch.int8),
+              "right_codes": ((rank, short), torch.int8),
+              "left_scale": ((rank,), getattr(torch, scale_dtype)),
+              "right_scale": ((rank,), getattr(torch, scale_dtype)),
+              "tail": (tail, getattr(torch, tail_dtype))}
+    if bias:
+        fields["bias"] = ((out_features,), getattr(torch, bias_dtype))
+    return fields
+
+
+def check_remapped_layout(state, prefix, **config):
+    """Refuse inconsistent checkpoint dimensions before constructing the layer."""
+    layout = _component_layout(**config)
+    for name, (shape, dtype) in layout.items():
+        value = state.get(prefix + name)
+        if (not isinstance(value, torch.Tensor) or value.shape != shape or value.dtype != dtype
+                or value.layout != torch.strided or value.is_meta or not value.is_contiguous()
+                or value.storage_offset() or value.untyped_storage().nbytes() != value.numel() * value.element_size()):
+            raise ValueError("RemappedLinear requires declared shapes, precision and minimal contiguous owned storage")
+    return layout
+
+
 class RemappedLinear(nn.Module):
     """Frozen signed codes + scales + tail; two decoded Linear operations.
 
@@ -77,24 +109,19 @@ class RemappedLinear(nn.Module):
                  tail_dtype="float16", scale_dtype="float32", compute_dtype="float32",
                  bias_dtype="float32"):
         super().__init__()
-        if (any(type(v) is not int or v < 1 for v in (in_features, out_features, rank))
-                or rank > min(in_features, out_features) or type(bias) is not bool
-                or tail_dtype not in _TAIL_DTYPES or scale_dtype not in _CORE_DTYPES
-                or compute_dtype not in _CORE_DTYPES or bias_dtype not in _CORE_DTYPES):
-            raise ValueError("Invalid RemappedLinear dimensions or explicit precision")
+        layout = _component_layout(in_features, out_features, rank, bias, tail_dtype,
+                                   scale_dtype, compute_dtype, bias_dtype)
         self.in_features, self.out_features, self.rank = in_features, out_features, rank
         self.tail_dtype, self.scale_dtype = tail_dtype, scale_dtype
         self.compute_dtype, self.bias_dtype = compute_dtype, bias_dtype
         self.tall = out_features >= in_features
-        short = min(in_features, out_features)
-        self.register_buffer("left_codes", torch.zeros((short, rank), dtype=torch.int8))
-        self.register_buffer("right_codes", torch.zeros((rank, short), dtype=torch.int8))
-        self.register_buffer("left_scale", torch.ones(rank, dtype=getattr(torch, scale_dtype)))
-        self.register_buffer("right_scale", torch.ones(rank, dtype=getattr(torch, scale_dtype)))
-        tail_shape = ((out_features-short, rank) if self.tall else (rank, in_features-short))
-        self.register_buffer("tail", torch.zeros(tail_shape, dtype=getattr(torch, tail_dtype)))
-        self.bias = nn.Parameter(torch.zeros(out_features, dtype=getattr(torch, bias_dtype)),
-                                 requires_grad=False) if bias else None
+        self.bias = None
+        for name, (shape, dtype) in layout.items():
+            value = torch.ones(shape, dtype=dtype) if name.endswith("_scale") else torch.zeros(shape, dtype=dtype)
+            if name == "bias":
+                self.bias = nn.Parameter(value, requires_grad=False)
+            else:
+                self.register_buffer(name, value)
 
     @classmethod
     def from_weight(cls, weight, rank, bias=None, *, tail_dtype="float16",
@@ -169,26 +196,16 @@ class RemappedLinear(nn.Module):
 
     @torch.jit.unused
     def validate_state(self, state, prefix=""):
-        short = min(self.in_features,self.out_features)
-        expected = {"left_codes":((short,self.rank),torch.int8),
-                    "right_codes":((self.rank,short),torch.int8),
-                    "left_scale":((self.rank,),getattr(torch,self.scale_dtype)),
-                    "right_scale":((self.rank,),getattr(torch,self.scale_dtype)),
-                    "tail":(((self.out_features-short,self.rank) if self.tall else
-                              (self.rank,self.in_features-short)),getattr(torch,self.tail_dtype))}
-        if self.bias is not None:
-            expected["bias"] = ((self.out_features,),getattr(torch,self.bias_dtype))
+        expected = check_remapped_layout(state, prefix, in_features=self.in_features,
+            out_features=self.out_features, rank=self.rank, bias=self.bias is not None,
+            tail_dtype=self.tail_dtype, scale_dtype=self.scale_dtype, compute_dtype=self.compute_dtype,
+            bias_dtype=self.bias_dtype)
         storage_names = {}
-        for name, (shape,dtype) in expected.items():
+        for name in expected:
             value = state[prefix+name]
-            if (not isinstance(value, torch.Tensor) or value.shape != shape
-                    or value.dtype != dtype
-                    or (value.is_floating_point() and not bool(torch.isfinite(value).all()))):
-                raise ValueError("RemappedLinear state conflicts with declared precision or shape")
+            if value.is_floating_point() and not bool(torch.isfinite(value).all()):
+                raise ValueError("RemappedLinear state must be finite")
             storage = value.untyped_storage()
-            if (not value.is_contiguous() or value.storage_offset()!=0
-                    or storage.nbytes()!=value.numel()*value.element_size()):
-                raise ValueError("RemappedLinear components require minimal contiguous owned storage")
             identity = (str(value.device),storage._cdata)
             if storage.nbytes() and identity in storage_names:
                 raise ValueError("RemappedLinear components must not share storage")
@@ -224,6 +241,14 @@ class RemappedLinear(nn.Module):
             if probe.dtype != value.dtype:
                 raise ValueError("RemappedLinear precision is fixed; rebuild with explicit component dtypes")
         return super()._apply(fn,recurse=recurse)
+
+    def load_state_dict(self, state_dict, strict=True, assign=False):
+        # PyTorch normally reports extra keys after copying known tensors.
+        if strict:
+            unexpected = set(state_dict).difference(dict(self.named_parameters()), dict(self.named_buffers()))
+            if unexpected:
+                raise RuntimeError(f"Unexpected key(s) in state_dict: {unexpected}")
+        return super().load_state_dict(state_dict, strict=strict, assign=assign)
 
     def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict,
                               missing_keys, unexpected_keys, error_msgs):

@@ -144,6 +144,10 @@ def ridge_from_inputs(layer, inputs, alpha):
 
 def planned_batches(split, updates=400, batch_size=64, seed=SEED):
     """Mirror the runner's DataLoader RNG, with all updates exactly 64 samples."""
+    if batch_size < 1 or updates < 0 or (updates and len(split.x) < batch_size):
+        raise ProtocolError("The training split must provide a complete batch for each update")
+    if updates == 0:
+        return []
     indices = torch.arange(len(split.x))
     loader = DataLoader(TensorDataset(indices), batch_size=batch_size, shuffle=True,
                         drop_last=True, generator=torch.Generator().manual_seed(seed))
@@ -247,8 +251,11 @@ def _read(path):
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
-def _baseline(historical_dir):
-    run = _read(Path(historical_dir)/"cnn-seed-42/run.json")
+def _baseline(historical_dir, expected=None):
+    run_path = Path(historical_dir)/"cnn-seed-42/run.json"
+    if expected is not None and measurement.file_hash(run_path) != expected["run_sha256"]:
+        raise ProtocolError("Frozen historical run changed")
+    run = _read(run_path)
     bundle = scenarios.build_cv_digits(SEED)
     if role_content_identity(bundle.manifest()["roles"]) != role_content_identity(run["data"]["roles"]):
         raise ProtocolError("Historical data IDs/x/y hashes changed")
@@ -258,7 +265,8 @@ def _baseline(historical_dir):
     model = bundle.original_model
     model.load_state_dict(torch.load(checkpoint["path"], map_location="cpu", weights_only=True), strict=True)
     model.eval()
-    if runner.model_state_hash(model) != run["baseline_hash"]:
+    expected_state = run["baseline_hash"] if expected is None else expected["baseline_hash"]
+    if runner.model_state_hash(model) != expected_state:
         raise ProtocolError("Historical baseline state identity changed")
     return bundle, model, run
 
@@ -357,6 +365,12 @@ def verify_protocol(output):
     for item in protocol["input_files"].values():
         if measurement.file_hash(item["path"]) != item["sha256"]:
             raise ProtocolError("Frozen package input changed")
+    historical = protocol["historical"]
+    run_path = Path(historical["directory"])/"cnn-seed-42/run.json"
+    for item in ({"path": run_path, "sha256": historical["run_sha256"]},
+                 historical["checkpoint"], *historical["artifacts"].values()):
+        if measurement.file_hash(item["path"]) != item["sha256"]:
+            raise ProtocolError("Frozen historical package input changed")
     return protocol
 
 
@@ -462,7 +476,7 @@ def transforms_worker(output):
     if _read(output/"ledger.json")["transform_attempts"] or (output/"transforms-progress.json").exists():
         raise ProtocolError("A started transform packet cannot be retried or overwritten; partial attempts count against27")
     torch.set_num_threads(CPU_THREADS)
-    bundle, baseline, _ = _baseline(protocol["historical"]["directory"])
+    bundle, baseline, _ = _baseline(protocol["historical"]["directory"], protocol["historical"])
     before_hash = runner.model_state_hash(baseline)
     baseline_outputs = {role:historical._predictions(baseline,getattr(bundle,role)) for role in ("validation","test")}
     observations = {role:historical._reference_observations(baseline,getattr(bundle,role),OBSERVED_PATHS) for role in ("validation","test")}
@@ -566,6 +580,7 @@ def transforms_worker(output):
 def recovery_worker(output, name, objective_name):
     output = Path(output)
     protocol = verify_protocol(output)
+    require_completed_attempt(output, "transforms")
     torch.set_num_threads(CPU_THREADS)
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
@@ -573,7 +588,7 @@ def recovery_worker(output, name, objective_name):
     torch.backends.cudnn.deterministic = True
     if not torch.cuda.is_available():
         raise ProtocolError("Approved GPU recovery unavailable; no implicit CPU fallback")
-    bundle, baseline, _ = _baseline(protocol["historical"]["directory"])
+    bundle, baseline, _ = _baseline(protocol["historical"]["directory"], protocol["historical"])
     transforms = _read(output/"transforms.json")
     if name == "dense":
         student = copy.deepcopy(baseline)
@@ -710,9 +725,24 @@ def monitored_job(output, job_id, arguments):
     return record
 
 
+def require_completed_attempt(output, job_id):
+    ledger = _read(output/"ledger.json")
+    attempts = [row for row in ledger["attempts"] if row["job_id"] == job_id]
+    if not attempts or attempts[-1].get("returncode") != 0 or attempts[-1].get("violation") is not None:
+        raise ProtocolError(f"No successful resource receipt for {job_id}")
+    last = attempts[-1]
+    path = output/"processes"/job_id/f"attempt-{last['attempt']}"/"resources.json"
+    if not path.is_file():
+        raise ProtocolError(f"No successful resource receipt for {job_id}")
+    receipt = _read(path)
+    if any(receipt.get(key) != last.get(key) for key in ("job_id", "attempt", "returncode", "violation")):
+        raise ProtocolError(f"Resource receipt differs from the ledger for {job_id}")
+
+
 def run_timing(output):
     output = Path(output)
     protocol = verify_protocol(output)
+    require_completed_attempt(output, "transforms")
     transforms = _read(output/"transforms.json")
     model_input = output/"model-timing-input.pt"
     data = torch.load(output/"data.pt",map_location="cpu",weights_only=True)
@@ -728,6 +758,7 @@ def run_timing(output):
         job = dict(session,source_artifact=source["path"],source_artifact_sha256=source["sha256"],input_path=input_record["path"],
                    input_file_sha256=input_record["sha256"],directory=str(directory),repeats=500,warmup=100,gpu_allocator_limit_bytes=GPU_LIMIT)
         if result_path.exists():
+            require_completed_attempt(output, session["session_id"])
             prior = _read(result_path)
             if stable_hash(prior["job"]) != stable_hash(job) or prior["source_artifact_sha256"] != source["sha256"]:
                 raise ProtocolError("Resumed timing result/job identity differs")
@@ -748,6 +779,7 @@ def run_timing(output):
 
 def run_recovery(output):
     output = Path(output)
+    require_completed_attempt(output, "transforms")
     names = ("conv2_svd","conv2_weighted","conv2_svd_linear16","conv2_weighted_linear16","dense")
     results = []
     for name in names:
@@ -755,6 +787,7 @@ def run_recovery(output):
             path = output/"recovery"/f"{name}-{objective}"/"result.json"
             if not path.exists():
                 monitored_job(output,f"recovery-{name}-{objective}",["--worker","recovery","--name",name,"--objective",objective])
+            require_completed_attempt(output, f"recovery-{name}-{objective}")
             row = _read(path)
             if row["name"] != name or row["objective"] != objective or row["training"]["training_steps"]!=400:
                 raise ProtocolError("Resumed recovery result identity differs")
