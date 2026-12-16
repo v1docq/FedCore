@@ -22,7 +22,11 @@ def model_descriptor(model):
         config = {key: getattr(model, key) for key in ("in_channels", "out_channels", "kernel_size", "stride", "padding", "dilation", "groups", "padding_mode")}
         config["bias"] = model.bias is not None
     elif type(model) is nn.Sequential:
-        return {"type": "Sequential", "layers": [model_descriptor(m) for m in model.children()]}
+        layers = list(model.named_children())
+        descriptor = {"type": "Sequential", "layers": [model_descriptor(m) for _, m in layers]}
+        if any(name != str(index) for index, (name, _) in enumerate(layers)):
+            descriptor["names"] = [name for name, _ in layers]
+        return descriptor
     elif type(model) is nn.ReLU:
         config = {"inplace": False}
     elif type(model) is nn.Flatten:
@@ -51,14 +55,19 @@ def _allocation_bytes(descriptor, depth=0):
         if type(value) is not int or not 1 <= value <= 100000:
             raise ContractError("invalid_architecture", "Invalid positive model dimension")
         return value
+    bias = int(config.get("bias") is not False)
     if descriptor.get("type") == "Linear":
-        elements = dimension("out_features") * (dimension("in_features") + 1)
+        elements = dimension("out_features") * (dimension("in_features") + bias)
     elif descriptor.get("type") in ("Conv1d", "Conv2d"):
         kernel = config.get("kernel_size")
         kernel = kernel if isinstance(kernel, (tuple, list)) else (kernel,) * (1 if descriptor["type"] == "Conv1d" else 2)
         if not kernel or len(kernel) > 2 or any(type(k) is not int or not 1 <= k <= 100000 for k in kernel):
             raise ContractError("invalid_architecture", "Invalid positive kernel dimensions")
-        elements = dimension("out_channels") * (dimension("in_channels") * math.prod(kernel) + 1)
+        groups = dimension("groups")
+        inputs, outputs = dimension("in_channels"), dimension("out_channels")
+        if inputs % groups or outputs % groups:
+            raise ContractError("invalid_architecture", "Convolution groups must divide both channel counts")
+        elements = outputs * ((inputs // groups) * math.prod(kernel) + bias)
     else:
         elements = 0
     return elements * (8 if descriptor.get("dtype") == "float64" else 4)
@@ -71,9 +80,17 @@ def build_model(descriptor, *, max_bytes=64 * 1024 * 1024, _depth=0):
         raise ContractError("invalid_architecture", "Invalid architecture descriptor")
     kind = descriptor.get("type")
     if kind == "Sequential":
-        if set(descriptor) != {"type", "layers"} or not isinstance(descriptor["layers"], (list, tuple)) or not 1 <= len(descriptor["layers"]) <= 128:
+        layers = descriptor.get("layers")
+        if set(descriptor) - {"type", "layers", "names"} or not isinstance(layers, (list, tuple)) or not 1 <= len(layers) <= 128:
             raise ContractError("invalid_architecture", "Sequential requires a bounded nonempty layer list")
-        model = nn.Sequential(*(build_model(d, max_bytes=max_bytes, _depth=_depth+1) for d in descriptor["layers"]))
+        names = descriptor.get("names", [str(i) for i in range(len(layers))])
+        if not isinstance(names, (list, tuple)) or len(names) != len(layers):
+            raise ContractError("invalid_architecture", "Sequential requires one name per layer")
+        model = nn.Sequential()
+        for name, layer in zip(names, layers):
+            if type(name) is not str or not name or "." in name or hasattr(model, name):
+                raise ContractError("invalid_architecture", "Invalid or duplicate layer name")
+            model.add_module(name, build_model(layer, max_bytes=max_bytes, _depth=_depth+1))
     else:
         keys = {"Linear": {"in_features", "out_features", "bias"},
                 "Conv1d": {"in_channels", "out_channels", "kernel_size", "stride", "padding", "dilation", "groups", "bias", "padding_mode"},
@@ -95,15 +112,7 @@ def build_model(descriptor, *, max_bytes=64 * 1024 * 1024, _depth=0):
                 values = value if isinstance(value, (tuple, list)) else (value,)
                 if len(values) > 2 or any(type(v) is not int or not -5 <= v <= 100000 for v in values):
                     raise ContractError("invalid_architecture", f"Invalid bounded dimensions: {key}")
-        if kind == "Linear":
-            estimate = config["in_features"] * config["out_features"] + config["out_features"]
-        elif kind.startswith("Conv"):
-            kernel = config["kernel_size"]
-            kernel = kernel if isinstance(kernel, (tuple, list)) else (kernel,) * (1 if kind == "Conv1d" else 2)
-            estimate = config["in_channels"] * config["out_channels"] * math.prod(kernel) + config["out_channels"]
-        else:
-            estimate = 0
-        if estimate < 0 or estimate * (8 if descriptor["dtype"] == "float64" else 4) > max_bytes:
+        if _depth and _allocation_bytes(descriptor, _depth) > max_bytes:
             raise ContractError("size_limit", "Architecture exceeds model allocation limit")
         factory = getattr(nn, kind)
         try:

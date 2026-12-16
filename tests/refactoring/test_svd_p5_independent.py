@@ -31,10 +31,12 @@ from fedcore.tools.registry.checkpoint_manager import CheckpointError, Checkpoin
 def isolated_cpu():
     previous = torch.get_num_threads()
     torch.set_num_threads(2)
-    with torch.random.fork_rng(devices=[]):
-        torch.manual_seed(140512)
-        yield
-    torch.set_num_threads(previous)
+    try:
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(140512)
+            yield
+    finally:
+        torch.set_num_threads(previous)
 
 
 def slice_source():

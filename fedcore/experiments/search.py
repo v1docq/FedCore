@@ -14,7 +14,7 @@ from datetime import timedelta
 
 import torch
 
-from .protocol import CandidateSpec, ProtocolError
+from .protocol import CandidateSpec, ProtocolError, canonical_json
 
 
 @dataclass(frozen=True)
@@ -319,6 +319,10 @@ def compare_search_runs(manifests, *, bootstrap_samples=1000, seed=0):
                 from .protocol import role_content_identity
                 if role_content_identity(left["data"]["roles"]) != role_content_identity(right["data"]["roles"]) or left["baseline_training"]["state_sha256"] != right["baseline_training"]["state_sha256"]:
                     raise ProtocolError("Paired methods must share all data roles and the trained baseline within a seed")
+                spaces = [run["search"].get("space") for run in (left, right)]
+                if (not all(isinstance(space, list) and space for space in spaces) or
+                        sorted(map(canonical_json, spaces[0])) != sorted(map(canonical_json, spaces[1]))):
+                    raise ProtocolError("Paired methods must share the same candidate space")
                 if any(record.get("cache_hit") for run in (left, right) for record in run["candidates"]):
                     raise ProtocolError("Cached computation cannot support a fair wall-time comparison")
             valid = [item for item in shared if runs[item]["search"]["status"] == "succeeded" and reference[item]["search"]["status"] == "succeeded"]
