@@ -74,18 +74,22 @@ def weighted_svd(matrix, moment, rank, *, ridge=0.0, rcond=None):
     eigenvalues = eigenvalues.clamp_min(0) + ridge
     cutoff = (rcond if rcond is not None else torch.finfo(m.dtype).eps * len(m)) * float(eigenvalues.max())
     positive = eigenvalues > cutoff
-    root = (vectors * eigenvalues.sqrt()) @ vectors.T
+    # Truncate on the same support as the pseudoinverse. Otherwise a discarded
+    # direction can consume the whole rank budget before back-projection.
+    root = (vectors * eigenvalues.sqrt().masked_fill(~positive, 0)) @ vectors.T
     inverse_values = torch.zeros_like(eigenvalues)
     inverse_values[positive] = eigenvalues[positive].rsqrt()
     inverse_root = (vectors * inverse_values) @ vectors.T
     approximation = w.clone() if rank == min(w.shape) else truncated_svd(w @ root, rank) @ inverse_root
     retained = eigenvalues[positive]
+    # Report the original weighted objective, including any discarded directions.
+    residual = ((w - approximation) @ vectors) * eigenvalues.sqrt()
     return {"approximation": approximation.to(matrix), "requested_rank": rank,
             "actual_rank": int(torch.linalg.matrix_rank(approximation)),
             "moment_rank": int(positive.sum()), "ridge": float(ridge), "rcond": rcond,
             "condition_number": float(retained.max() / retained.min()) if retained.numel() else None,
             "nullspace_policy": "preserve_operator_at_full_rank_else_zero",
-            "weighted_error_squared": float(((w - approximation) @ root).square().sum())}
+            "weighted_error_squared": float(residual.square().sum())}
 
 
 def layer_matrices(layer):
