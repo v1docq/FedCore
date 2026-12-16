@@ -41,12 +41,11 @@ def scripted_search(monkeypatch):
     monkeypatch.setattr(search, "graph_genotype", lambda graph, space: normalize_genotype(graph.genotype, space))
 
     class Objective:
-        def __init__(self, quality, cost, **kwargs):
-            self.quality, self.cost = quality, cost
+        def __init__(self, quality, cost=None, **kwargs):
+            self.quality, self.cost = quality, cost or {}
 
         def read(self, graph):
-            return (next(iter(self.quality.values()))(graph),
-                    next(iter(self.cost.values()))(graph))
+            return tuple(metric(graph) for metric in (*self.quality.values(), *self.cost.values()))
 
     script = SimpleNamespace(run=lambda optimizer, objective: None, constructed=[])
 
@@ -95,6 +94,26 @@ def scripted_search(monkeypatch):
             fitness_context="synthetic validation; no model execution", initial_genotypes=initial, **kwargs)
 
     return SimpleNamespace(clock=clock, script=script, run=run)
+
+
+def test_common_four_objective_contract_does_not_create_fitness_for_a_missing_metric(scripted_search):
+    from fedcore.algorithm.low_rank.search_selection import SearchObjective, SearchObjectives
+
+    profile = SearchObjectives((SearchObjective("ce", "nat"), SearchObjective("bytes", "bytes"),
+                                SearchObjective("p95", "ms"), SearchObjective("rate", "samples/s", True)))
+    measured = iter((search.GrammarFitness(.2, 100, True, (2., 200.)),
+                     search.GrammarFitness(.1, 50, True, (1., float("nan")))))
+
+    def script(optimizer, objective):
+        assert objective.read(optimizer.graphs[0]) == (.2, 100, 2., -200.)
+        with pytest.raises(ValueError, match="NumericalFailure"):
+            objective.read(optimizer.graphs[1])
+
+    scripted_search.script.run = script
+    result = scripted_search.run(lambda workflow: next(measured), objectives=profile)
+    assert result["charged_evaluations"] == 2 and result["failure_count"] == 1
+    assert result["report_archive"][0]["objectives"] == [.2, 100, 2., 200.]
+    assert result["objective_profile"] == profile.describe()
 
 
 def test_crossover_reserves_both_children_before_operator_execution(scripted_search):

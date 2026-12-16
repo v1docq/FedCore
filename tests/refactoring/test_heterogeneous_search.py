@@ -10,6 +10,7 @@ from fedcore.algorithm.heterogeneous.search import common_initial,run_search
 from fedcore.algorithm.low_rank.compression_graph import CalibrationRef,ModelVersion
 from fedcore.algorithm.low_rank.cv_grammar import CVBlockDomain,CVGrammarSpace
 from fedcore.algorithm.low_rank.grammar_search import GrammarFitness,GrammarSearchConfig
+from fedcore.algorithm.low_rank.search_selection import SurvivorSelection
 from fedcore.experiments.heterogeneous_data import split_roles
 
 
@@ -48,6 +49,30 @@ def test_prefix_rejects_duplicates_and_wrong_length_before_evaluation():
         with pytest.raises(ValueError,match='distinct'):
             run_search(space,config,lambda w:pytest.fail('No evaluation permitted'),
                 arm=SearchArm.STAGED,fitness_context='test',initial_genotypes=initial)
+
+
+@pytest.mark.parametrize("selection", [SurvivorSelection.TRUTHFUL_CROWDING, SurvivorSelection.AGE2_GEOMETRY])
+def test_real_golem_candidate_modes_use_their_survivor_policy(selection):
+    if selection is SurvivorSelection.AGE2_GEOMETRY:
+        pytest.importorskip("pymoo")
+        pytest.importorskip("numba")
+    space = metadata_space()
+    config = GrammarSearchConfig(seed=101, population_size=4, generations=8, max_evaluations=20,
+                                 max_proposals=120, max_seconds=45, mutation_only=True)
+    prefix = common_initial(space, config.population_size, config.seed)
+
+    def evaluate(workflow):
+        size = workflow.structural_workflow.expected_storage_bytes
+        return GrammarFitness(1.0 - size / 50_000_000, size)
+
+    result = run_search(space, config, evaluate, arm=SearchArm.BASIC, fitness_context="finite front",
+                        initial_genotypes=prefix, survivor_selection=selection)
+    attempts = [row for row in result["trace"] if row["event"] == "evaluated"]
+    survival = [row for row in result["trace"] if row["event"] == "survivors_selected"]
+    assert result["parent_selection"] == "SPEA2"
+    assert len(attempts) == result["charged_evaluations"] == config.max_evaluations
+    assert len({row["canonical_attempt_key"] for row in attempts}) == len(attempts)
+    assert survival and all(row["selection"] == selection.value for row in survival)
 
 
 def test_new_roles_partition_and_stratify_training_only():
