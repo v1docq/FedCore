@@ -67,7 +67,7 @@ def archive(root):
                     result["records"].append(record)
                 resource_sha = save(root / "attempts" / identifier / "resources.json", {
                     "admission": result["admission"], "returncode": 0, "violation": None,
-                    "post_exit": {"status": "admitted", "worker_exited": True}})
+                    "post_exit": {"status": "admitted", "worker_exited": True, "worker_returncode": 0}})
                 result["resources"] = {"path": "Z:/unavailable/resources.json", "sha256": resource_sha}
             entry["stages"][stage] = {"relative_path": relative.replace("/", "\\"),
                                       "sha256": save(root / relative, result)}
@@ -121,3 +121,43 @@ def test_reference_index_traversal_fails_without_mutating_originals(tmp_path):
     with pytest.raises(ValueError, match="forbidden"):
         adapter.replay(root, tmp_path / "output")
     assert before == (root / "run.json").read_bytes()
+
+
+def test_replay_does_not_create_its_own_reference(tmp_path):
+    root = tmp_path / "archive"
+    archive(root)
+    with pytest.raises(ValueError, match="must be distinct"):
+        adapter.replay(root, root / "analysis")
+    with pytest.raises(ValueError, match="must be distinct"):
+        adapter.replay(root, tmp_path / "replay", reference_analysis=tmp_path / "replay")
+    with pytest.raises(ValueError, match="must already exist"):
+        adapter.replay(root, tmp_path / "replay", reference_analysis=tmp_path / "absent")
+    assert not (tmp_path / "replay").exists()
+
+
+def test_passed_pilot_requires_main_outcome(tmp_path):
+    root = tmp_path / "archive"
+    archive(root)
+    run = json.loads((root / "run.json").read_text(encoding="utf-8"))
+    row = next(row for row in run["profiles"] if row["device"] == "cpu" and row["batch"] == 64)
+    del row["stages"]["main"]
+    save(root / "run.json", run)
+    with pytest.raises(ValueError, match="requires the corresponding main"):
+        adapter.replay(root, tmp_path / "replay")
+
+
+def test_post_exit_cannot_certify_a_different_returncode(tmp_path):
+    root = tmp_path / "archive"
+    archive(root)
+    run = json.loads((root / "run.json").read_text(encoding="utf-8"))
+    row = next(row for row in run["profiles"] if row["device"] == "cpu" and row["batch"] == 64)
+    path = root / adapter.normalize_reference(row["stages"]["pilot"]["relative_path"])
+    resource_path = path.with_name("resources.json")
+    resource = json.loads(resource_path.read_text(encoding="utf-8"))
+    resource["post_exit"]["worker_returncode"] = 1
+    result = json.loads(path.read_text(encoding="utf-8"))
+    result["resources"]["sha256"] = save(resource_path, resource)
+    row["stages"]["pilot"]["sha256"] = save(path, result)
+    save(root / "run.json", run)
+    with pytest.raises(ValueError, match="failed resource/post-exit proof"):
+        adapter.replay(root, tmp_path / "replay")
