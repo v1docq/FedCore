@@ -166,14 +166,15 @@ def run_job(output, job, protocol, package_start, stage_deadline):
             ram = psutil.virtual_memory().available
             peak, samples = max(peak, rss), samples+1
             minimum_ram = ram if minimum_ram is None else min(minimum_ram, ram)
-            if rss > 8*1024**3:
-                stop = "rss_limit"
-            elif ram < 4*1024**3:
-                stop = "ram_reserve"
-            elif now >= hard_deadline:
-                stop = "hard_deadline"
+            if stop is None:
+                if rss > 8*1024**3:
+                    stop = "rss_limit"
+                elif ram < 4*1024**3:
+                    stop = "ram_reserve"
+                elif now >= hard_deadline:
+                    stop = "hard_deadline"
             active_path = directory/"active-request.json"
-            if job["kind"].startswith("matrix"):
+            if stop is None and job["kind"].startswith("matrix"):
                 try:
                     active = read_json(active_path) if active_path.exists() else None
                 except (OSError, json.JSONDecodeError) as error:
@@ -193,12 +194,12 @@ def run_job(output, job, protocol, package_start, stage_deadline):
             time.sleep(.1)
     result_path = directory/"result.json"
     result = read_json(result_path) if result_path.exists() else None
-    if status_monitor_error is not None:
+    if stop is not None and stop not in ("hard_deadline", "request_hard_deadline"):
         status = "failed"
-    elif process.returncode == 0 and result and result.get("status") == "succeeded":
-        status = "partial" if result.get("partial") else "succeeded"
     elif stop in ("hard_deadline", "request_hard_deadline") or (result and result.get("status") == "partial"):
         status = "partial"
+    elif process.returncode == 0 and result and result.get("status") == "succeeded":
+        status = "partial" if result.get("partial") else "succeeded"
     else:
         status = "failed"
     completed = time.perf_counter()

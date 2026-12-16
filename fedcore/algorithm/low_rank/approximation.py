@@ -64,6 +64,17 @@ def _finite(value, stage):
     return value
 
 
+def _is_psd_spectrum(eigenvalues):
+    """Check a finite symmetric eigenspectrum using a relative tolerance."""
+    minimum = float(eigenvalues.min())
+    if minimum >= 0:
+        return True
+    # A negative minimum implies nonzero scale. Comparing the ratio also
+    # avoids underflowing an absolute tolerance for subnormal spectra.
+    relative_tolerance = 16 * torch.finfo(eigenvalues.dtype).eps * eigenvalues.numel()
+    return -minimum / float(eigenvalues.abs().max()) <= relative_tolerance
+
+
 def _svd(value, stage):
     _finite(value, stage)
     try:
@@ -127,7 +138,7 @@ def prepare_weighted_metric(moment, policy=MetricPolicy(), *, device=None):
             raise NumericalDomainViolation("metric eigensolve could not converge within the numerical domain") from error
         _finite(eigenvalues, "metric eigenvalues")
         _finite(vectors, "metric eigenvectors")
-        if float(eigenvalues.min()) < -tolerance:
+        if not _is_psd_spectrum(eigenvalues):
             raise NumericalDomainViolation("moment must be positive semidefinite")
         eigenvalues = eigenvalues.clamp_min(0) + policy.ridge
         _finite(eigenvalues, "regularized metric eigenvalues")
