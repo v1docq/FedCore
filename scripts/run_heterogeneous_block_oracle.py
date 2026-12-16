@@ -211,20 +211,22 @@ def supervise(args):
     dirty = subprocess.check_output(["git", "status", "--porcelain"], cwd=REPO, text=True, timeout=3).strip()
     if head != args.source_revision or dirty:
         raise ValueError("Clean frozen source revision required")
+    model = str(Path(args.model).resolve(strict=True))
+    evidence = str(Path(args.evidence).resolve(strict=True))
     root = Path(args.output).resolve()
     root.mkdir(parents=True, exist_ok=False)
     module = REPO / "fedcore/experiments/heterogeneous_block_oracle.py"
     publish(root / "plan.json", dict(source_revision=head, started_at=started, deadline=started+work_seconds,
         max_seconds=SECONDS, max_RSS_bytes=RSS_LIMIT, script_sha256=sha(__file__), module_sha256=sha(module),
-        model=str(Path(args.model).resolve(strict=True)), evidence=str(Path(args.evidence).resolve(strict=True)),
+        model=model, evidence=evidence,
         unique_saved_rows=8, literal_ORT_calls=1, mathematical_variants=3, integer_convolutions=6,
         thread_environment=THREAD_ENV, GPU_requested=False, training=False, search=False,
         cleanup_reserve_seconds=SECONDS-WORK_SECONDS, monitoring_poll_seconds=POLL_SECONDS,
         previous_seconds=previous_seconds, remaining_seconds=remaining_seconds,
         RSS_semantics="sampled sum of stable owned launcher and recursively captured descendants; no OS memory quota"))
     import psutil
-    command = [sys.executable, "-u", str(Path(__file__).resolve()), "--mode", "worker", "--model", args.model,
-               "--evidence", args.evidence, "--output", str(root), "--source-revision", head]
+    command = [sys.executable, "-u", str(Path(__file__).resolve()), "--mode", "worker", "--model", model,
+               "--evidence", evidence, "--output", str(root), "--source-revision", head]
     environment = dict(os.environ, **THREAD_ENV, PYTHONDONTWRITEBYTECODE="1")
     with (root / "console.log").open("x", encoding="utf-8") as stream:
         child = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT,
