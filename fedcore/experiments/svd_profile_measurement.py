@@ -397,7 +397,8 @@ def collect_aafm_kl_candidates(baseline, bundle, protocol, *, target_paths, rank
             score, count = _validation_kl(teacher, current, bundle.validation, bundle.task, protocol.batch_size)
             observations.append(IsolatedRankEvaluation(op.path, rank, score,
                 exact_unique_cost(op.storages(rank), unit), baseline_id, "validation_kl_teacher_to_student",
-                "minimize", "validation", checkpoint_id, baseline_hash, statistics_id))
+                "minimize", "validation", checkpoint_id, baseline_hash, statistics_id,
+                candidate_id=candidate.candidate_id))
             records.append({"path": op.path, "rank": rank, "candidate": candidate.to_dict(),
                             "transform": transform, "statistics_id": statistics_id, "validation_kl": score,
                             "kl_observations": count, "local_cost": exact_unique_cost(op.storages(rank), unit),

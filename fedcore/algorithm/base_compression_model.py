@@ -64,13 +64,15 @@ class BaseCompressionModel:
 
         self.logger.debug(f"fedcore_id: {self._fedcore_id}")
 
-        self._model_id_before = None
-        self._model_id_after = None
-        self._model_before_cached = None
-        self._model_after_cached = None
+        self._reset_fit_models()
         self._registry = ModelRegistry()
 
         self.logger.debug(f"BaseCompressionModel initialized with ModelRegistry, auto_cleanup={self._registry.auto_cleanup}")
+
+    def _reset_fit_models(self):
+        """Detach both snapshots so a new attempt cannot reload an earlier result."""
+        self._model_id_before = self._model_id_after = None
+        self._model_before_cached = self._model_after_cached = None
 
     # def _save_and_clear_cache(self):
     #     """Save model and clear cache using ModelRegistry.

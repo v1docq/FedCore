@@ -86,7 +86,16 @@ def model_state_hash(model):
         if isinstance(value, torch.dtype):
             return str(value)
         return json_value(value)
-    return stable_hash({"architecture": str(model), "state": describe(model.state_dict())})
+    state = model.state_dict()
+    identity = {"architecture": str(model), "state": describe(state)}
+    # Keep the existing identity for fully trainable models without extra buffers.
+    frozen = [name for name, parameter in model.named_parameters() if not parameter.requires_grad]
+    buffers = {name: describe(value) for name, value in model.named_buffers() if name not in state}
+    if frozen:
+        identity["frozen_parameters"] = sorted(frozen)
+    if buffers:
+        identity["nonpersistent_buffers"] = buffers
+    return stable_hash(identity)
 
 
 @contextmanager
@@ -185,7 +194,11 @@ def train_model(model, split, task, *, epochs, batch_size, learning_rate, device
     for hook in ('before_step', 'after_step'):
         if batch_objective is not None and hasattr(batch_objective, hook) and not callable(getattr(batch_objective, hook)):
             raise ProtocolError('Training transition hooks must be callable')
-    split.verify_integrity()
+    declare = getattr(batch_objective, 'declare_training_data', None)
+    if callable(declare):
+        declare(split.manifest())
+    else:
+        split.verify_integrity()
     model.to(device)
     loader = DataLoader(TensorDataset(split.x, split.y), batch_size=batch_size, shuffle=True,
                         generator=torch.Generator().manual_seed(seed), drop_last=drop_last)
@@ -201,6 +214,7 @@ def train_model(model, split, task, *, epochs, batch_size, learning_rate, device
     if teacher is not None:
         if teacher is model or not isinstance(feature_path, str):
             raise ProtocolError('GFM teacher must be independent with an explicit late feature point')
+        teacher_checkpoint = model_state_hash(teacher)
         teacher = copy.deepcopy(teacher).to(device).eval().requires_grad_(False)
     history = []
     resource_history = []
@@ -279,7 +293,7 @@ def train_model(model, split, task, *, epochs, batch_size, learning_rate, device
             "optimizer_state_bytes": sum(optimizer_storages.values()),
             "gradient_tensor_bytes": sum(p.grad.numel()*p.grad.element_size() for p in trainable if p.grad is not None)}
     if teacher is not None:
-        evidence.update(objective='GFM_late_feature_mse',teacher_checkpoint=model_state_hash(teacher),
+        evidence.update(objective='GFM_late_feature_mse',teacher_checkpoint=teacher_checkpoint,
                         teacher_feature_map={'teacher':feature_path,'student':feature_path})
     if batch_objective is not None:
         evidence['recovery_objective'] = json_value(batch_objective.evidence)
@@ -380,8 +394,11 @@ def apply_candidate(model, bundle, protocol, candidate):
         validate_sparse_storage(model)
     except ValueError as error:
         raise UnsupportedOperation(str(error)) from error
-    model = copy.deepcopy(model)
     method, parameters = candidate.method, json_value(candidate.parameters)
+    # Weighted SVD preflights its live buffers before producing its own copy.
+    # Each step of a nonempty chain also returns an independent result.
+    if method not in ("weighted_svd", "chain"):
+        model = copy.deepcopy(model)
     if method in ('hassle_free', 'losparse', 'sola', 'flexigpt', 'prunenet', 'moe_i2'):
         from fedcore.algorithm.pruning.sparse.execution import parse_sparse_spec, transform_sparse
         if set(parameters) - {'spec', 'target_paths'} or 'spec' not in parameters:
@@ -516,8 +533,9 @@ def apply_candidate(model, bundle, protocol, candidate):
         if type(spec) is Bolaco:
             # Explicit group IDs, never silently inferred from task labels.
             groups = parameters.get('group_ids')
-            if groups is None:
-                raise ProtocolError('Bolaco requires explicit calibration group_ids')
+            if not isinstance(groups, list) or not groups or any(
+                    type(group) is not int or not -(2**63) <= group < 2**63 for group in groups):
+                raise ProtocolError('Bolaco requires calibration integer group_ids in the int64 range')
             options['group_labels']=torch.tensor(groups,dtype=torch.long)
         if type(spec) is SVDLLMV5:
             if parameters.get('finetune_epochs',0)!=0 or 'gfm_feature_path' in parameters:
@@ -596,7 +614,7 @@ def apply_candidate(model, bundle, protocol, candidate):
         from fedcore.algorithm.low_rank.topology import module_paths
         selected = parameters.get("target_paths")
         explicit_ranks = parameters.get("ranks")
-        if explicit_ranks is not None and (not isinstance(explicit_ranks, dict) or selected is None
+        if "ranks" in parameters and (not isinstance(explicit_ranks, dict) or selected is None
                 or set(explicit_ranks) != set(selected)
                 or any(type(value) is not int or value < 1 for value in explicit_ranks.values())):
             raise ProtocolError("ranks must map every explicit target path to a positive integer")
@@ -813,7 +831,7 @@ class ExperimentRunner:
                 with _seeded(self.protocol.seed, self.protocol.device):
                     model, evidence = apply_candidate(self.baseline_model, self.bundle, self.protocol, candidate)
                 record["stages_seconds"]["operation"] = time.perf_counter() - stage
-                record["operation"] = evidence
+                record["operation"] = _redact(evidence)
                 record["result_model_sha256"] = model_state_hash(model)
                 stage = time.perf_counter()
                 measurement = measure_artifact(model, self.bundle.validation.x[:self.protocol.batch_size], path / "model",
@@ -857,8 +875,10 @@ class ExperimentRunner:
     def _artifact_quality(self, artifact, split, output_path):
         loaded = load_artifact(artifact)
         with torch.inference_mode():
-            values = [_call_loaded(loaded, artifact, split.x[start:start + self.protocol.batch_size].to(artifact["device"])).detach().cpu()
-                      for start in range(0, len(split.x), self.protocol.batch_size)]
+            values = []
+            for start in range(0, len(split.x), self.protocol.batch_size):
+                batch = split.x[start:start + self.protocol.batch_size].to(artifact["device"], copy=True)
+                values.append(_call_loaded(loaded, artifact, batch).detach().cpu())
         predictions = torch.cat(values)
         quality = _quality(predictions, split, self.bundle.task)
         torch.save({"ids": list(split.ids), "targets": split.y, "predictions": predictions}, output_path)
@@ -899,7 +919,7 @@ class ExperimentRunner:
             raise ProtocolError("Duplicate candidate configurations")
         try:
             self._prepare()
-            self.manifest["candidate_plan"] = [candidate.to_dict() for candidate in candidates]
+            self.manifest["candidate_plan"] = [_redact(candidate.to_dict()) for candidate in candidates]
             for candidate in candidates:
                 if candidate.method != "baseline":
                     self._evaluate(candidate)
@@ -919,7 +939,7 @@ class ExperimentRunner:
             self._prepare()
             result = run_search(tuple(space), config, self._evaluate, self.baseline_record, self.protocol,
                                 start_time=self.started, event=self._event)
-            self.manifest["search"] = result
+            self.manifest["search"] = _redact(result)
             return self._finalize()
         except KeyboardInterrupt:
             self.manifest["status"] = "interrupted"
@@ -945,9 +965,9 @@ class ExperimentRunner:
             info = manifest["data"]["roles"][role]
             arguments = (tuple(info["ids"]), tuple(info["unit_ids"]), tuple(tuple(pair) for pair in info["intervals"]))
             if "files" in data[role]:
-                files = data[role]["files"]
-                splits[role] = TensorSplit.from_npy(files["x"]["path"], files["y"]["path"], *arguments,
-                                                  expected_hashes=(files["x"]["sha256"], files["y"]["sha256"]))
+                axes = data[role]["files"]
+                splits[role] = TensorSplit.from_npy(axes["x"]["path"], axes["y"]["path"], *arguments,
+                                                  expected_hashes=(axes["x"]["sha256"], axes["y"]["sha256"]))
             else:
                 splits[role] = TensorSplit(data[role]["x"], data[role]["y"], *arguments)
         bundle = ExperimentBundle(**splits, task=manifest["data"]["task"], original_model=model,

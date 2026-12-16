@@ -78,6 +78,39 @@ def test_public_store_keeps_complete_provenance(context):
         store.close()
 
 
+def test_public_workflow_rebuilds_statistics_after_nonpersistent_scale_change():
+    class Scale(nn.Module):
+        def forward(self, x):
+            return x * self.scale
+
+    model = nn.Sequential(Scale(), nn.Linear(2, 2, bias=False)).eval()
+    model[0].register_buffer("scale", torch.tensor([10., 1.]), persistent=False)
+    nn.init.eye_(model[1].weight)
+    data, choice = torch.eye(2), WeightedChoice(1)
+
+    def plan():
+        space = prepare_grammar_space(model, data, alternatives={"1": (choice,)}, graph_version="v1")
+        return workflow(space, choice, ("1",))
+
+    store = StatisticsStore(1024)
+    try:
+        first = execute_workflow(model, data, plan(), store=store)
+        assert type(first) is WorkflowSuccess
+        model[0].scale.copy_(torch.tensor([1., 10.]))
+        updated, events = plan(), []
+        reused = execute_workflow(model, data, updated, store=store, phase_callback=events.append)
+        cold = execute_workflow(model, data, updated)
+        assert type(reused) is type(cold) is WorkflowSuccess
+        torch.testing.assert_close(reused.model(data), cold.model(data), rtol=0, atol=0)
+        assert first.model(data).abs().sum(dim=0).argmax().item() == 0
+        assert cold.model(data).abs().sum(dim=0).argmax().item() == 1
+        assert [event["cache_hit"] for event in events
+                if event["phase"] == "observe" and event["state"] == "completed"] == [False]
+        assert len(store.refs) == 2
+    finally:
+        store.close()
+
+
 def test_later_scope_failure_keeps_only_earlier_committed_statistics(monkeypatch):
     import fedcore.algorithm.low_rank.grammar_execution as runtime
     from fedcore.algorithm.low_rank.graph_execution import CompressionGraphError
