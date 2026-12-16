@@ -84,6 +84,34 @@ def _json(path, value):
     Path(path).write_text(json.dumps(value, sort_keys=True, indent=2, allow_nan=False), encoding="utf-8")
 
 
+def _check_backend_probe(reference, actual, spec, diagnostic_path, *, provenance=None):
+    """Preserve numerical evidence before rejecting a backend comparison."""
+    if (not isinstance(reference, np.ndarray) or not isinstance(actual, np.ndarray)
+            or reference.ndim != 2 or actual.shape != reference.shape
+            or not reference.size or not np.isfinite(reference).all() or not np.isfinite(actual).all()):
+        raise BackendContractError("TensorRTOutputContract", "Finite matching classifier output arrays required")
+    difference = np.abs(actual.astype(np.float64) - reference.astype(np.float64))
+    close = np.isclose(actual, reference, rtol=spec.backend_rtol, atol=spec.backend_atol)
+    accepted = bool(close.all())
+    bounds = spec.backend_atol + spec.backend_rtol * np.abs(reference.astype(np.float64))
+    zero_bound_violations = int(np.count_nonzero((bounds == 0) & (difference > 0)))
+    normalized = np.divide(difference, bounds, out=np.zeros_like(difference), where=bounds > 0)
+    comparison = dict(schema="heterogeneous_backend_probe_v1", accepted=accepted,
+        shape=list(reference.shape), backend_rtol=spec.backend_rtol, backend_atol=spec.backend_atol,
+        max_abs_error=float(difference.max()), mean_abs_error=float(difference.mean()),
+        violating_count=int(np.count_nonzero(~close)), violating_indices=np.argwhere(~close).tolist(),
+        max_normalized_error=None if zero_bound_violations else float(normalized.max()),
+        zero_bound_violations=zero_bound_violations, provenance=provenance,
+        argmax_agreement=float(np.mean(actual.argmax(1) == reference.argmax(1))),
+        cpu_qdq_logits=reference.tolist(), tensorrt_logits=actual.tolist())
+    _json(diagnostic_path, comparison)
+    if not accepted:
+        raise BackendContractError("TensorRTOutputMismatch",
+            "Reloaded TensorRT engine differs from CPU Q/DQ reference; max_abs_error="
+            + str(comparison["max_abs_error"]))
+    return comparison
+
+
 def deployment_size(manifest_path):
     path = Path(manifest_path)
     manifest = json.loads(path.read_text(encoding="utf-8"))
@@ -162,6 +190,10 @@ def inspect_qdq(graph, selected_nodes):
         conv = nodes.get(name)
         if conv is None or conv.op_type != "Conv":
             raise BackendContractError("MissingQuantizedConv", name)
+        if len(conv.input) > 2:
+            bias_producer = producers.get(conv.input[2])
+            if bias_producer is not None and bias_producer.op_type == "DequantizeLinear":
+                raise BackendContractError("QuantizedBias", "Conv bias must retain its float32 representation")
         for index in (0, 1):
             dq = producers.get(conv.input[index])
             if dq is None or dq.op_type != "DequantizeLinear" or len(dq.input) != 3:
@@ -255,8 +287,14 @@ def export_onnx_qdq(model, calibration, workflow, destination, *, spec=BackendSp
         if spec.runtime == 'tensorrt':
             from fedcore.experiments.heterogeneous_device import require_cuda_binding
             cuda_binding = require_cuda_binding(spec.device_uuid)
+        # Own the exact calibration bytes before checking their workflow binding.
+        # A caller mutation between validation and PTQ must never become a new
+        # implicitly accepted calibration identity.
+        _calibration(calibration)
+        calibration_source = calibration
+        calibration = calibration.detach().clone(memory_format=torch.contiguous_format)
         _check_recovered(model, calibration, workflow)
-        calibration_identity = _calibration(calibration)
+        calibration_identity = workflow.space.structural_space.calibration.fingerprint
         import onnx
         import onnxruntime as ort
         output = Path(destination).resolve()
@@ -266,7 +304,8 @@ def export_onnx_qdq(model, calibration, workflow, destination, *, spec=BackendSp
         source_inventory = capture_inventory(model)
         recovered_identity = inventory_fingerprint(source_inventory)
         peak = workflow.space.structural_space.options.max_peak_bytes
-        storage_guard(6 * inventory_cost(source_inventory, "bytes"), peak)
+        storage_guard(6 * inventory_cost(source_inventory, "bytes")
+                      + calibration.numel() * calibration.element_size(), peak)
         folded = _fold_bn(model)
         selected_paths = _selected_convs(folded, workflow)
         with tempfile.TemporaryDirectory(prefix="fedcore-heterogeneous-") as temporary:
@@ -301,7 +340,8 @@ def export_onnx_qdq(model, calibration, workflow, destination, *, spec=BackendSp
                                 activation_type=QuantType.QInt8, weight_type=QuantType.QInt8,
                                 per_channel=True, nodes_to_quantize=list(selected.values()), op_types_to_quantize=["Conv"],
                                 extra_options={"ActivationSymmetric": True, "WeightSymmetric": True,
-                                               "CalibTensorRangeSymmetric": True, "QDQKeepRemovableActivations": True})
+                                               "CalibTensorRangeSymmetric": True, "QDQKeepRemovableActivations": True,
+                                               "QuantizeBias": False})
             else:
                 model_path.write_bytes(float_path.read_bytes())
         graph = onnx.load(str(model_path), load_external_data=False)
@@ -324,6 +364,7 @@ def export_onnx_qdq(model, calibration, workflow, destination, *, spec=BackendSp
                     "representation": model.representation_config(),
                     "selected_conv_paths": list(selected_paths), "selected_conv_nodes": selected,
                     "qdq_verified_nodes": list(coverage), "stem_head_downsample_policy": "float32",
+                    "conv_bias_policy": "float32_no_INT32_dequantize",
                     "float_export_max_abs_error": float(np.max(np.abs(reference - actual))),
                     "quantized_probe_max_abs_error": float(np.max(np.abs(reference - qoutput))),
                     "float_tensor_bytes": inventory_cost(source_inventory, "bytes"),
@@ -345,13 +386,15 @@ def export_onnx_qdq(model, calibration, workflow, destination, *, spec=BackendSp
                 raise BackendContractError("ReloadMismatch", "Fresh deployment load changed Q/DQ outputs")
         else:
             hardware_output = runtime(probe.numpy())
-            if not np.allclose(hardware_output, qoutput, rtol=spec.backend_rtol, atol=spec.backend_atol):
-                raise BackendContractError("TensorRTOutputMismatch", "Reloaded TensorRT engine differs from CPU Q/DQ reference")
+            comparison = _check_backend_probe(qoutput, hardware_output, spec, output / "backend-probe.json",
+                provenance=dict(probe_fingerprint=_calibration(probe),
+                    onnx_sha256=_sha(model_path), engine_sha256=_sha(primary)))
             manifest["hardware_validation"] = "TensorRT_engine_reloaded_kernel_inspected_probe_verified_not_benchmarked"
-            manifest["backend_probe_max_abs_error"] = float(np.max(np.abs(hardware_output - qoutput)))
+            manifest["backend_probe_max_abs_error"] = comparison["max_abs_error"]
         if inventory_fingerprint(capture_inventory(model)) != recovered_identity:
             raise BackendContractError("SourceMutation", "Export changed the caller-owned recovered candidate")
-        if _calibration(calibration) != calibration_identity:
+        if (_calibration(calibration) != calibration_identity
+                or _calibration(calibration_source) != calibration_identity):
             raise BackendContractError("StaleCalibration", "Calibration changed during export or independent reload")
         # Publish the self-contained loader entry only after every postcondition.
         # Failed exports can retain diagnostic files, but are not loadable packages.
@@ -396,8 +439,16 @@ def _compile_tensorrt(model_path, output, spec, selected_nodes):
     engine = runtime.deserialize_cuda_engine(engine_path.read_bytes())
     if engine is None:
         raise BackendContractError("TensorRTReload", "Independent serialized engine load failed")
+    inspection_context = engine.create_execution_context()
+    if inspection_context is None or not inspection_context.set_input_shape(
+            "images", (spec.opt_batch_size, 3, 32, 32)):
+        raise BackendContractError("TensorRTInspector", "A concrete input shape is required for kernel inspection")
     inspector = engine.create_engine_inspector()
+    inspector.execution_context = inspection_context
     description = inspector.get_engine_information(trt.LayerInformationFormat.JSON)
+    # Keep rejected inspection evidence for diagnosis. Only the deployment
+    # manifest marks an accepted independently validated artifact.
+    (output / "engine-inspector.json").write_text(description, encoding="utf-8")
     information = json.loads(description)
     layers = information if type(information) is list else information.get("Layers", [])
     if type(layers) is not list:
@@ -405,7 +456,6 @@ def _compile_tensorrt(model_path, output, spec, selected_nodes):
     for selected in selected_nodes:
         if not _confirmed_int8_layer(layers, selected):
             raise BackendContractError("TensorRTFloatFallback", "No confirmed INT8 kernel for " + selected)
-    _json(output / "engine-inspector.json", information)
     return engine_path, {"versions_tensorrt": trt.__version__, "hardware_validation": "TensorRT_engine_reloaded_kernel_inspected_not_benchmarked",
                          "tensorrt_int8_verified_nodes": list(selected_nodes), "inspector_sha256": _sha(output / "engine-inspector.json")}
 
