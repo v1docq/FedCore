@@ -94,7 +94,7 @@ def describe_model(model):
         validate_sparse_storage(model)
     except ValueError as error:
         raise CheckpointError(str(error)) from error
-    _validate_remapped_state(model,model.state_dict())
+    _validate_remapped_state(model)
     from fedcore.algorithm.quantization.checkpoint import validate_quantized_storage
     try:
         validate_quantized_storage(model)
@@ -140,7 +140,7 @@ def _precheck_cv_checkpoint(model):
                 pending.append((child, path + '.' + name if path else name))
 
 
-def _validate_remapped_state(model,state):
+def _validate_remapped_state(model, state=None):
     """Private packed parts cannot share any nonempty model-state storage.
 
     Validate both the live constructor after topology restoration and incoming
@@ -149,15 +149,22 @@ def _validate_remapped_state(model,state):
     """
     from fedcore.algorithm.low_rank.dobi_remapping import RemappedLinear
     from fedcore.algorithm.low_rank.topology import module_paths
-    packed_keys = set()
-    for path,layer in module_paths(model).items():
-        if type(layer) is not RemappedLinear:
-            continue
-        prefix = path+'.' if path else ''
-        if any(name in layer.__dict__ for name in ('forward','decoded_factors',
-                'representation_config','validate_state','state_dict','_save_to_state_dict',
-                '_load_from_state_dict')):
+    paths = module_paths(model)
+    packed = [(path, layer) for path, layer in paths.items() if type(layer) is RemappedLinear]
+    if not packed:
+        return
+    for _, layer in packed:
+        if any(name in layer.__dict__ for name in ('forward', 'decoded_factors', 'representation_config',
+                'validate_state', 'state_dict', '_save_to_state_dict', '_load_from_state_dict', 'load_state_dict')):
             raise CheckpointError('RemappedLinear checkpoint requires unmodified representation methods')
+    if state is None:
+        # A parent hook can also overwrite a child's entry in the shared mapping.
+        if any(layer._state_dict_hooks or layer._state_dict_pre_hooks for layer in paths.values()):
+            raise CheckpointError('RemappedLinear checkpoints do not support state_dict hooks')
+        state = model.state_dict()
+    packed_keys = set()
+    for path, layer in packed:
+        prefix = path + '.' if path else ''
         try:
             RemappedLinear.validate_state(layer,state,prefix)
         except (ValueError,TypeError,KeyError,RuntimeError) as error:
@@ -166,8 +173,6 @@ def _validate_remapped_state(model,state):
         packed_keys.update(prefix+name for name in names)
         if layer.bias is not None:
             packed_keys.add(prefix+'bias')
-    if not packed_keys:
-        return
     groups = {}
     for name,value in state.items():
         if not isinstance(value,torch.Tensor):
@@ -183,7 +188,8 @@ def _buffer_paths(model):
     from fedcore.algorithm.low_rank.topology import module_paths
     return {f'{path}.{name}' if path else name: tensor
             for path, module in module_paths(model).items()
-            for name, tensor in module._buffers.items() if tensor is not None}
+            for name, tensor in module._buffers.items()
+            if tensor is not None and name not in module._non_persistent_buffers_set}
 
 
 def _buffer_aliases(model):
@@ -203,13 +209,22 @@ def _retie_buffers(model, groups):
             paths[owner]._buffers[name] = source
 
 
+def _same_buffer_values(left, right):
+    if left.is_complex():
+        left = torch.view_as_real(left.resolve_conj())
+        right = torch.view_as_real(right.resolve_conj())
+    if left.is_floating_point():
+        return torch.allclose(left, right, rtol=0, atol=0, equal_nan=True)
+    return torch.equal(left, right)
+
+
 def _validate_tied_buffers(model, state):
     groups = _buffer_aliases(model)
     for group in groups:
         values = [state.get(path) for path in group]
         if any(not isinstance(value, torch.Tensor) for value in values) or any(
                 value.shape!=values[0].shape or value.dtype!=values[0].dtype
-                or not torch.equal(value,values[0]) for value in values[1:]):
+                or not _same_buffer_values(value, values[0]) for value in values[1:]):
             raise CheckpointError('Conflicting state values for a shared buffer')
     return groups
 
@@ -255,8 +270,26 @@ def _validate_p3_state(model, state):
             if any(value.dtype != basis.dtype or not bool(torch.isfinite(value).all())
                    for value in (mean,correction)):
                 raise CheckpointError('CTR affine state requires finite values and the declared dtype')
-            expected_correction = mean-basis@(basis.T@mean)
-            if not torch.allclose(correction,expected_correction,rtol=tolerance,atol=tolerance):
+            # The solver computes the correction in float64 before storing
+            # mean, basis and correction independently at table precision.
+            u, mu = basis.double(), mean.double()
+            scale = mu.abs().amax()
+            if scale == 0:
+                scale = 1.
+            mu = mu / scale
+            if u.shape[0] == u.shape[1]:
+                # A complete orthogonal basis has zero residual. Only the
+                # double-precision eigensolve and dot products round here.
+                expected_correction = torch.zeros_like(mu)
+                bound = 16 * len(mu) * torch.finfo(torch.double).eps
+            else:
+                expected_correction = mu - u @ (u.T @ mu)
+                # Account for rounding each stored operand (basis twice)
+                # and both dot products, even under cancellation.
+                magnitude = mu.abs() + u.abs() @ (u.abs().T @ mu.abs())
+                bound = (4 * torch.finfo(basis.dtype).eps
+                         + 2 * len(mu) * torch.finfo(torch.double).eps) * magnitude
+            if not bool(((correction.double() / scale - expected_correction).abs() <= bound).all()):
                 raise CheckpointError('CTR affine correction conflicts with its basis and mean')
 
 
@@ -382,8 +415,10 @@ def _describe_model(model, seen, path):
     if isinstance(model, LoRALayer):
         if type(model) not in (LoRALayer, Linear, Embedding, Conv2d):
             return None
-        if model.merged:
-            raise CheckpointError('Unmerge LoRA before saving a restorable adapter checkpoint')
+        # state_dict saves the unmerged base. Replaying only active adapters
+        # cannot reproduce a disabled or inactive adapter folded into the base.
+        if model.merged and (model.disable_adapters or not set(model.merged_adapters) <= set(model.active_adapters)):
+            raise CheckpointError('Unmerge inactive LoRA adapters before saving a checkpoint')
         return {'type': 'LoRA', 'base': _describe_model(model.base_layer, seen, path + '.base_layer' if path else 'base_layer'),
                 'adapters': [{'name': name, 'r': rank, 'alpha': model.lora_alpha[name],
                               'dropout': getattr(model.lora_dropout[name], 'p', 0.)} for name, rank in model.r.items()],
@@ -430,7 +465,7 @@ def build_model(description):
     return _build_model(description, {}, '')
 
 
-def _build_model(description, seen, path):
+def _build_model(description, seen, path, state=None):
     if not isinstance(description, dict):
         raise CheckpointError('Architecture is missing: provide model= or model_factory=')
     if not path:
@@ -452,7 +487,7 @@ def _build_model(description, seen, path):
         for name, child in description['children'].items():
             if not isinstance(name, str) or not name or '.' in name:
                 raise CheckpointError('Invalid child module name')
-            model.add_module(name, _build_model(child, seen, f'{path}.{name}' if path else name))
+            model.add_module(name, _build_model(child, seen, f'{path}.{name}' if path else name, state))
         return model
     from fedcore.models.network_impl.decomposed_layers import DecomposableLayers
     decomposed = {cls.__name__: cls for cls in DecomposableLayers.values()}
@@ -492,7 +527,7 @@ def _build_model(description, seen, path):
                 model = ReferenceMoE.from_config(config, device='cpu', dtype=getattr(torch, description['dtype'][6:]))
             seen[path] = model
             for name, child in children.items():
-                model._modules[name] = _build_model(child, seen, f'{path}.{name}' if path else name)
+                model._modules[name] = _build_model(child, seen, f'{path}.{name}' if path else name, state)
             if type(model.router) is not nn.Linear or type(model.experts) is not nn.ModuleList or len(model.experts) != model.num_experts:
                 raise ValueError('Invalid MoE graph')
         except (ValueError, TypeError, KeyError) as error:
@@ -525,9 +560,13 @@ def _build_model(description, seen, path):
                 or config['left_dtype'] != 'int8' or config['right_dtype'] != 'int8'):
             raise CheckpointError('Invalid RemappedLinear descriptor')
         try:
-            model = RemappedLinear(**{key:config[key] for key in ('in_features','out_features',
-                'rank','bias','tail_dtype','scale_dtype','compute_dtype','bias_dtype')})
-        except (ValueError,TypeError) as error:
+            options = {key: config[key] for key in ('in_features', 'out_features', 'rank', 'bias',
+                       'tail_dtype', 'scale_dtype', 'compute_dtype', 'bias_dtype')}
+            if state is not None:
+                from fedcore.algorithm.low_rank.dobi_remapping import check_remapped_layout
+                check_remapped_layout(state, path + '.' if path else '', **options)
+            model = RemappedLinear(**options)
+        except (ValueError, TypeError, RuntimeError) as error:
             raise CheckpointError('Invalid RemappedLinear constructor') from error
         seen[path] = model
         return model
@@ -567,7 +606,7 @@ def _build_model(description, seen, path):
             raise CheckpointError('Unknown or missing P3 projection options')
         dtype = getattr(torch, description['dtype'][6:])
         def p3_child(name):
-            return _build_model(children[name], seen, f'{path}.{name}' if path else name)
+            return _build_model(children[name], seen, f'{path}.{name}' if path else name, state)
         try:
             if kind == 'CTRFieldGraph':
                 if set(children) != {'fields','linear'}:
@@ -575,6 +614,9 @@ def _build_model(description, seen, path):
                 field_tables, linear = p3_child('fields'), p3_child('linear')
                 if type(field_tables) is not nn.ModuleDict or type(linear) is not CTRLinearSum:
                     raise ValueError('Invalid CTR graph children')
+                for table in field_tables.values():
+                    if type(table) is nn.Embedding:
+                        table.to(dtype=dtype)
                 model = CTRFieldGraph(field_tables, linear, config['interaction_pairs'])
             else:
                 factory = {'FixedProjectorLinear':FixedProjectorLinear,
@@ -636,11 +678,19 @@ def _build_model(description, seen, path):
             if set(children) != set(expected_children):
                 raise ValueError('Reference module children must match the explicit graph')
             for name, expected in expected_children.items():
-                restored = _build_model(children[name], seen, f'{path}.{name}' if path else name)
-                if sparse_expert and type(restored) in (FactorizedLinear, PackedNMLinear, IndexedResidualLinear):
-                    bias = restored.left.bias if type(restored) is FactorizedLinear else restored.bias
+                restored = _build_model(children[name], seen, f'{path}.{name}' if path else name, state)
+                if type(restored) is FactorizedLinear:
+                    if (type(restored.left) is not nn.Linear or type(restored.right) is not nn.Linear
+                            or restored.in_features != expected.in_features
+                            or restored.out_features != expected.out_features
+                            or restored.left.weight.shape != (expected.out_features, restored.rank)
+                            or restored.right.weight.shape != (restored.rank, expected.in_features)
+                            or restored.right.bias is not None
+                            or (restored.left.bias is None) != (expected.bias is None)):
+                        raise ValueError('Invalid reference graph projection factors')
+                elif sparse_expert and type(restored) in (PackedNMLinear, IndexedResidualLinear):
                     if (restored.in_features != expected.in_features or restored.out_features != expected.out_features
-                            or (bias is None) != (expected.bias is None)):
+                            or (restored.bias is None) != (expected.bias is None)):
                         raise ValueError('Sparse expert factor dimensions do not match')
                 elif (type(restored) is not nn.Linear or restored.weight.shape != expected.weight.shape
                       or (restored.bias is None) != (expected.bias is None)):
@@ -663,7 +713,7 @@ def _build_model(description, seen, path):
             raise CheckpointError('Invalid P2 representation descriptor')
         dtype = getattr(torch, description['dtype'][6:])
         def child(name):
-            return _build_model(children.get(name), seen, f'{path}.{name}' if path else name)
+            return _build_model(children.get(name), seen, f'{path}.{name}' if path else name, state)
         try:
             if kind == 'FactorizedLinear':
                 model = FactorizedLinear(config['in_features'], config['out_features'],
@@ -698,7 +748,7 @@ def _build_model(description, seen, path):
         metadata = description.get('representation')
         if not isinstance(metadata, Mapping) or description.get('dtype') not in ('torch.float16', 'torch.bfloat16', 'torch.float32', 'torch.float64'):
             raise CheckpointError('Invalid decomposed layer descriptor')
-        base = _build_model(description.get('base'), {}, '').to(dtype=getattr(torch, description['dtype'][6:]))
+        base = _build_model(description.get('base'), {}, '', state).to(dtype=getattr(torch, description['dtype'][6:]))
         model = decomposed[kind](base, decomposing_mode=False)
         if kind == 'DecomposedConv2d':
             model._spatial = metadata.get('decomposing_mode') == 'spatial'
@@ -712,7 +762,7 @@ def _build_model(description, seen, path):
         return model
     if kind == 'LoRA':
         from fedcore.models.network_modules.layers.lora import Linear, Conv2d, Embedding
-        base = _build_model(description.get('base'), seen, path + '.base_layer' if path else 'base_layer')
+        base = _build_model(description.get('base'), seen, path + '.base_layer' if path else 'base_layer', state)
         mapping = {nn.Linear: Linear, nn.Conv2d: Conv2d, nn.Embedding: Embedding}
         adapters = description.get('adapters')
         if type(base) not in mapping or not isinstance(adapters, list) or not adapters:
@@ -854,14 +904,15 @@ class CheckpointManager:
             except ValueError as error:
                 raise CheckpointError(str(error)) from error
         candidate = deepcopy(model) if model is not None else (
-            model_factory() if model_factory is not None else build_model(payload.get('architecture')))
+            model_factory() if model_factory is not None else _build_model(payload.get('architecture'), {}, '', state))
         if not isinstance(candidate, nn.Module):
             raise CheckpointError('The architecture factory must return torch.nn.Module')
         _precheck_cv_checkpoint(candidate)
-        from fedcore.algorithm.low_rank.topology import module_paths, parameter_paths, TopologyError
-        from fedcore.algorithm.low_rank.svd_tools import retie_parameters, validate_tied_state
-        graph = payload.get('topology')
-        if graph is not None:
+        from fedcore.algorithm.low_rank.topology import inspect_topology, module_paths, parameter_paths, TopologyError
+        from fedcore.algorithm.low_rank.svd_tools import retie_parameters, validate_svd_parameter_types, validate_tied_state
+        from fedcore.models.network_impl.decomposed_layers import IDecomposed
+        graph = payload.get('topology') if 'format' in payload else None
+        if 'format' in payload and 'topology' in payload:
             if not isinstance(graph, Mapping) or type(graph.get('version')) is not int or graph['version'] != 1:
                 raise CheckpointError('Unknown checkpoint topology version')
             paths = module_paths(candidate)
@@ -885,10 +936,31 @@ class CheckpointManager:
                     paths[owner]._modules[name] = source
                 paths = module_paths(candidate)
             params = parameter_paths(candidate)
-            for group in graph['parameter_aliases']:
-                if any(params[path].shape != params[group[0]].shape for path in group):
-                    raise CheckpointError('Incompatible checkpoint parameter aliases')
-            retie_parameters(candidate, graph['parameter_aliases'])
+            trainable = payload.get('requires_grad', {})
+            aliases = graph['parameter_aliases']
+            for group in aliases:
+                if any(path not in params or params[path].shape != params[group[0]].shape for path in group):
+                    raise CheckpointError('Incompatible checkpoint parameter_aliases')
+                first = state.get(group[0])
+                if not isinstance(first, torch.Tensor) or any(
+                        not isinstance(state.get(path), torch.Tensor) or state[path].dtype != first.dtype
+                        or not torch.equal(state[path], first) for path in group[1:]):
+                    raise CheckpointError(f'Conflicting checkpoint values for tied Parameters: {group}')
+                if len({trainable[path] for path in group if path in trainable}) > 1:
+                    raise CheckpointError('Conflicting requires_grad for tied Parameters')
+            topology = inspect_topology(candidate)
+            if set(map(frozenset, topology.module_aliases)) != set(map(frozenset, graph['module_aliases'])):
+                raise CheckpointError('Checkpoint module aliases do not match the architecture')
+            if topology.storage_aliases:
+                raise CheckpointError('Checkpoint restoration does not support shared storage views')
+            # Architecture validators must see the declared ties on the temporary candidate.
+            retie_parameters(candidate, aliases)
+        else:
+            try:
+                aliases = validate_tied_state(candidate, state).parameter_aliases
+            except TopologyError as error:
+                raise CheckpointError(str(error)) from error
+        if graph is not None:
             groups = graph.get('buffer_aliases', _buffer_aliases(candidate))
             buffers = _buffer_paths(candidate)
             if (not isinstance(groups,(tuple,list)) or any(
@@ -910,7 +982,7 @@ class CheckpointManager:
             validate_sparse_storage(candidate, state)
         except ValueError as error:
             raise CheckpointError(str(error)) from error
-        _validate_remapped_state(candidate,candidate.state_dict())
+        _validate_remapped_state(candidate)
         _validate_remapped_state(candidate,state)
         from fedcore.algorithm.quantization.checkpoint import validate_quantized_storage
         try:
@@ -918,10 +990,6 @@ class CheckpointManager:
         except (ValueError,TypeError,KeyError) as error:
             raise CheckpointError('Invalid private quantization storage') from error
         buffer_ties = _validate_tied_buffers(candidate,state)
-        try:
-            topology = validate_tied_state(candidate, state)
-        except TopologyError as error:
-            raise CheckpointError(str(error)) from error
         expected = candidate.state_dict()
         if not _same_state_shape(state, expected):
             raise CheckpointError('Checkpoint keys or tensor shapes do not match the architecture')
@@ -943,17 +1011,26 @@ class CheckpointManager:
                 raise CheckpointError('Invalid P5 architecture state') from error
         # assign retains each tensor dtype; restoration never mutates supplied models.
         try:
+            for path, layer in candidate.named_modules():
+                if isinstance(layer, IDecomposed):
+                    prefix = f'{path}.' if path else ''
+                    fields = ('weight', 'U', 'S', 'Vh', 'bias')
+                    validate_svd_parameter_types(state[prefix + name] for name in fields if prefix + name in state)
             candidate.load_state_dict(state, strict=True, assign=True)
         except (RuntimeError, KeyError, TypeError, ValueError) as error:
             raise CheckpointError(f'Checkpoint weights are incompatible: {error}') from error
         candidate.to(device or 'cpu')
         # assign=True and device conversion may each replace Parameter objects.
-        retie_parameters(candidate, topology.parameter_aliases)
+        retie_parameters(candidate, aliases)
+        if graph is not None:
+            actual = inspect_topology(candidate).parameter_aliases
+            if set(map(frozenset, actual)) != set(map(frozenset, aliases)):
+                raise CheckpointError('Checkpoint parameter_aliases do not match the architecture')
         _retie_buffers(candidate,buffer_ties)
         training = payload.get('training', {})
-        for name, child in candidate.named_modules():
+        for name, child in candidate.named_modules(remove_duplicate=False):
             child.training = training.get(name, child.training)
-        for name, param in candidate.named_parameters():
+        for name, param in candidate.named_parameters(remove_duplicate=False):
             param.requires_grad_(payload.get('requires_grad', {}).get(name, param.requires_grad))
         if 'method_evidence' in payload:
             import json
@@ -961,6 +1038,11 @@ class CheckpointManager:
                 candidate._fedcore_method_evidence = json.loads(json.dumps(payload['method_evidence'], allow_nan=False))
             except (TypeError, ValueError) as error:
                 raise CheckpointError('Invalid finite method evidence') from error
+        for layer in candidate.modules():
+            if isinstance(layer, IDecomposed):
+                layer._weight_requires_grad = any(
+                    parameter.requires_grad for parameter in (layer.weight, layer.U, layer.S, layer.Vh)
+                    if parameter is not None)
         return candidate
 
     def load_from_file(self, checkpoint_path, device=None, *, model=None, model_factory=None):

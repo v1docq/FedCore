@@ -131,6 +131,27 @@ def test_upstream_change_invalidates_current_student_downstream_statistic():
         store.read(first.statistic_refs[1], expected=second.statistic_refs[1].provenance)
 
 
+def test_nonpersistent_running_mean_invalidates_input_moment():
+    norm = nn.BatchNorm1d(2)
+    norm.register_buffer("running_mean", torch.tensor([2., 0.]), persistent=False)
+    model = nn.Sequential(norm, nn.Linear(2, 2, bias=False)).eval()
+    nn.init.eye_(model[1].weight)
+    data = torch.cat((torch.eye(2), -torch.eye(2)))
+    store, fresh = StatisticsStore(1024), StatisticsStore(1024)
+    try:
+        first = execute_fixed_graph(model, data, _graph(model, data, rank=1), store=store)
+        norm.running_mean.copy_(torch.tensor([0., 2.]))
+        graph = _graph(model, data, rank=1)
+        reused = execute_fixed_graph(model, data, graph, store=store)
+        cold = execute_fixed_graph(model, data, graph, store=fresh)
+        torch.testing.assert_close(reused.model(data), cold.model(data), rtol=0, atol=0)
+        assert reused.evidence["observe_forward_calls"] > 0
+        assert first.statistic_refs[0].key_digest != reused.statistic_refs[0].key_digest
+    finally:
+        fresh.close()
+        store.close()
+
+
 def test_owned_store_ingress_egress_capacity_and_close():
     model, data = nn.Linear(4, 3).double(), _rows()
     store = StatisticsStore(128)
