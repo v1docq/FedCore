@@ -82,10 +82,19 @@ def validate_p5_state(model, state, prefix=""):
         return
     _runtime_guard(model)
     expected = model.state_dict()
+    # assign=True preserves storage, even when topology metadata declares no tie.
+    # Separate copies of an intended tie are legal and are retied after loading.
+    owners = {}
     for name, value in expected.items():
         actual = state.get(prefix + name)
         if (not isinstance(actual, torch.Tensor) or actual.shape != value.shape
+                or actual.layout != torch.strided or actual.device.type != "cpu"
                 or actual.dtype != value.dtype
                 or (actual.is_floating_point() and not bool(torch.isfinite(actual).all()))):
             raise ValueError("P5 state requires finite tensors with the declared shapes and dtypes")
+        if actual.numel():
+            storage = actual.untyped_storage().data_ptr()
+            declared = value.untyped_storage().data_ptr()
+            if owners.setdefault(storage, declared) != declared:
+                raise ValueError("P5 checkpoint introduces undeclared shared tensor storage")
     model.validate_checkpoint_state(state, prefix=prefix)

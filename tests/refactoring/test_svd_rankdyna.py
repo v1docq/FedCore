@@ -10,6 +10,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from fedcore.algorithm.low_rank.method_errors import MethodSpecError
+from fedcore.algorithm.low_rank.method_specs import parse_method
 from fedcore.algorithm.low_rank.rankdyna_specs import (
     RankDyna, RankDynaID, initial_rankdyna_state, update_rankdyna_ema,
     rankdyna_group_budget, advance_rankdyna)
@@ -53,7 +54,7 @@ def actual_step(objective, opt, data, target):
 
 
 @pytest.mark.parametrize("changes", [
-    {"updates": 0}, {"updates": True}, {"seed": -1}, {"seed": 2**63},
+    {"target_fraction": 10**400}, {"updates": 0}, {"updates": True}, {"seed": -1}, {"seed": 2**63},
     {"target_fraction": -0.01}, {"target_fraction": 1.01}, {"target_fraction": float("nan")},
     {"beta": 1}, {"beta": -1}, {"warmup_steps": 1}, {"cooldown_steps": 1},
     {"prune_interval": 0}, {"parameter_budget": -1}, {"parameter_budget": True},
@@ -61,7 +62,7 @@ def actual_step(objective, opt, data, target):
 ])
 def test_invalid_explicit_specs_refused(changes):
     with pytest.raises(MethodSpecError):
-        RankDyna(**changes)
+        parse_method("rankdyna", changes)
 
 
 @pytest.mark.parametrize("initial", [1, 2, 3, 8, 17])
@@ -324,6 +325,20 @@ def test_explicit_cross_entropy_and_selected_bias_training():
     bias = objective.model.bias.detach().clone()
     actual_step(objective, optimizer(objective), data, labels)
     assert not torch.equal(bias, objective.model.bias)
+
+
+@pytest.mark.parametrize("inplace", [False, True])
+def test_export_preserves_calibration_and_avoids_device_seeds(inplace, monkeypatch):
+    model = nn.Sequential(nn.LeakyReLU(0.1, inplace=inplace), linear())
+    objective = prepare_rankdyna(model, ("1",), RankDyna(target_fraction=1))
+    data = rows()
+    actual_step(objective, optimizer(objective), data.clone(), data)
+    seeds = []
+    monkeypatch.setattr(torch.cuda, "manual_seed_all", seeds.append)
+    rng = torch.get_rng_state()
+    objective.finalize(model, data, 2)
+    assert torch.equal(data, rows())
+    assert torch.equal(rng, torch.get_rng_state()) and not seeds
 
 
 def test_selected_aliases_and_storage_ties_refused_before_any_mutation():

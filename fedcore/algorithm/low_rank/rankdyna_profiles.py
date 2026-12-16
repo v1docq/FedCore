@@ -407,7 +407,7 @@ class RankDynaObjective:
             raise RankDynaProfileError("Nonempty CPU tensor calibration is required for export verification")
         replacements = {}
         with torch.no_grad(), torch.random.fork_rng(devices=[]):
-            torch.manual_seed(self.spec.seed)
+            torch.random.default_generator.manual_seed(self.spec.seed)
             for path, layer in layers.items():
                 if layer.rank:
                     pair = FactorPair((layer.u.detach()*layer.s.detach()[None, :]).contiguous(),
@@ -431,12 +431,12 @@ class RankDynaObjective:
         try:
             with torch.no_grad():
                 for batch in calibration.split(batch_size):
-                    reference = _forward(model, batch)
+                    reference = _forward(model, batch.clone())
                     if not isinstance(reference, torch.Tensor):
                         raise RankDynaProfileError("Export verification requires tensor model outputs")
                     candidate = replace_modules_atomically(model, replacements)
                     try:
-                        actual = _forward(candidate, batch)
+                        actual = _forward(candidate, batch.clone())
                         if not isinstance(actual, torch.Tensor) or actual.shape != reference.shape:
                             raise RankDynaProfileError("Export changed the model output contract")
                         _finite(reference, "pre-export output")

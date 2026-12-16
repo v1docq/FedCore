@@ -6,8 +6,11 @@ from .method_errors import MethodSpecError
 
 
 def _finite(value, name, *, positive=False):
-    if (type(value) not in (int, float) or not math.isfinite(value)
-            or (value <= 0 if positive else value < 0)):
+    try:
+        valid = type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:
+        valid = False
+    if not valid or (value <= 0 if positive else value < 0):
         raise MethodSpecError(f"{name} must be finite and {'positive' if positive else 'nonnegative'}")
 
 
