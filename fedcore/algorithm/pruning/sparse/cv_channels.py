@@ -37,6 +37,36 @@ def _config(num_classes, widths, ranks, channels):
     return num_classes, tuple(widths), tuple(ranks), tuple(tuple(value) for value in channels)
 
 
+def _conv_factors(width, rank, outgoing, **options):
+    return nn.Sequential(nn.Conv2d(width, rank, 3, 1, 1, bias=False, **options),
+                         nn.Conv2d(rank, outgoing, 1, bias=False, **options))
+
+
+class CVResidualConv2(nn.Module):
+    """Two compact convolutions with the same input and output coordinates."""
+
+    def __init__(self, base, correction):
+        super().__init__()
+        self.base = base
+        self.correction = correction
+
+    def forward(self, x):
+        return self.base(x) + self.correction(x)
+
+
+def validate_conv2_correction(correction, widths, ranks):
+    if correction is None:
+        return
+    if (type(correction) is not tuple or len(correction) != 2 or type(correction[0]) is not str
+            or correction[0] not in BLOCK_PATHS or type(correction[1]) is not int or correction[1] < 1):
+        raise ValueError("Declare one block and a positive Conv2 correction rank")
+    index = BLOCK_PATHS.index(correction[0])
+    output = BLOCK_OUTPUTS[index]
+    if widths[index] != output or ranks[index] is None or (
+            (ranks[index] + correction[1]) * (9 * output + output) >= 9 * output ** 2):
+        raise ValueError("Conv2 correction requires full input coordinates and combined compact factor storage")
+
+
 class CVBasicBlock(nn.Module):
     expansion = 1
 
@@ -47,8 +77,7 @@ class CVBasicBlock(nn.Module):
         self.bn1 = nn.BatchNorm2d(width, **options)
         self.relu = nn.ReLU(inplace=True)
         self.conv2 = (nn.Conv2d(width, out_channels, 3, 1, 1, bias=False, **options) if rank is None else
-                      nn.Sequential(nn.Conv2d(width, rank, 3, 1, 1, bias=False, **options),
-                                    nn.Conv2d(rank, out_channels, 1, bias=False, **options)))
+                      _conv_factors(width, rank, out_channels, **options))
         self.bn2 = nn.BatchNorm2d(out_channels, **options)
         self.downsample = (nn.Sequential(nn.Conv2d(in_channels, out_channels, 1, stride, bias=False, **options),
                                         nn.BatchNorm2d(out_channels, **options))
@@ -70,13 +99,15 @@ class CifarResNet18(nn.Module):
     tensors to that dense state_dict contract.
     """
     def __init__(self, num_classes=10, *, block_widths=None, conv2_ranks=None,
-                 channel_indices=None, device=None, dtype=None):
+                 channel_indices=None, conv2_correction=None, device=None, dtype=None):
         super().__init__()
         widths = BLOCK_OUTPUTS if block_widths is None else block_widths
         ranks = (None,) * 8 if conv2_ranks is None else conv2_ranks
         channels = tuple(tuple(range(width)) for width in widths) if channel_indices is None else channel_indices
         self.num_classes, self.block_widths, self.conv2_ranks, self.channel_indices = _config(
             num_classes, widths, ranks, channels)
+        validate_conv2_correction(conv2_correction, self.block_widths, self.conv2_ranks)
+        self.conv2_correction = conv2_correction
         if dtype not in (None, torch.float32):
             raise ValueError("The bounded CV constructor requires float32")
         options = {"device": device, "dtype": dtype}
@@ -88,8 +119,12 @@ class CifarResNet18(nn.Module):
             blocks = []
             for position in range(2):
                 index = 2 * (stage - 1) + position
-                blocks.append(CVBasicBlock(BLOCK_INPUTS[index], BLOCK_OUTPUTS[index], widths[index],
-                                           BLOCK_STRIDES[index], ranks[index], **options))
+                block = CVBasicBlock(BLOCK_INPUTS[index], BLOCK_OUTPUTS[index], widths[index],
+                                     BLOCK_STRIDES[index], ranks[index], **options)
+                if conv2_correction is not None and conv2_correction[0] == BLOCK_PATHS[index]:
+                    block.conv2 = CVResidualConv2(
+                        block.conv2, _conv_factors(widths[index], conv2_correction[1], BLOCK_OUTPUTS[index], **options))
+                blocks.append(block)
             setattr(self, f"layer{stage}", nn.Sequential(*blocks))
         self.avgpool = nn.AdaptiveAvgPool2d((1, 1))
         self.fc = nn.Linear(512, num_classes, **options)
@@ -106,17 +141,27 @@ class CifarResNet18(nn.Module):
         return self.fc(torch.flatten(self.avgpool(x), 1))
 
     def representation_config(self):
-        return {"version": 1, "num_classes": self.num_classes, "block_widths": list(self.block_widths),
-                "conv2_ranks": list(self.conv2_ranks), "channel_indices": [list(value) for value in self.channel_indices]}
+        config = {"version": 1, "num_classes": self.num_classes, "block_widths": list(self.block_widths),
+                  "conv2_ranks": list(self.conv2_ranks), "channel_indices": [list(value) for value in self.channel_indices]}
+        if self.conv2_correction is not None:
+            config.update(version=2, conv2_correction=list(self.conv2_correction))
+        return config
 
     @classmethod
     def from_config(cls, config, *, device=None, dtype=None):
-        if (type(config) is not dict or set(config) != {"version", "num_classes", "block_widths", "conv2_ranks", "channel_indices"}
-                or type(config["version"]) is not int or config["version"] != 1):
-            raise ValueError("Exact version-1 CIFAR ResNet18 config required")
+        base_fields = {"version", "num_classes", "block_widths", "conv2_ranks", "channel_indices"}
+        if type(config) is not dict or type(config.get("version")) is not int:
+            raise ValueError("Exact versioned CIFAR ResNet18 config required")
+        version = config["version"]
+        if version == 1 and set(config) == base_fields:
+            correction = None
+        elif version == 2 and set(config) == base_fields | {"conv2_correction"} and type(config["conv2_correction"]) is list:
+            correction = tuple(config["conv2_correction"])
+        else:
+            raise ValueError("Exact versioned CIFAR ResNet18 config required")
         values = _config(config["num_classes"], config["block_widths"], config["conv2_ranks"], config["channel_indices"])
         return cls(values[0], block_widths=values[1], conv2_ranks=values[2], channel_indices=values[3],
-                   device=device, dtype=dtype)
+                   conv2_correction=correction, device=device, dtype=dtype)
 
 
 def make_cifar_resnet18(num_classes=10, **options):
@@ -154,7 +199,8 @@ def _safe_metadata(value, depth=0):
 def _instance_guard(layer):
     """Validate raw instance slots and registries before any user-owned iteration."""
     additional = {
-        CifarResNet18: {"num_classes", "block_widths", "conv2_ranks", "channel_indices"},
+        CifarResNet18: {"num_classes", "block_widths", "conv2_ranks", "channel_indices", "conv2_correction"},
+        CVResidualConv2: set(),
         CVBasicBlock: {"stride", "downsample"},
         nn.Conv2d: {"in_channels", "out_channels", "kernel_size", "stride", "padding", "dilation", "transposed",
                     "output_padding", "groups", "padding_mode", "_reversed_padding_repeated_twice"},
@@ -232,7 +278,8 @@ def validate_cv_model(model, *, cpu=False):
         if type(registry) not in (dict, OrderedDict) or len(registry):
             raise ValueError("CV profile cannot execute under global module hooks or opaque hook registries")
     _config(model.num_classes, model.block_widths, model.conv2_ranks, model.channel_indices)
-    allowed = (CifarResNet18, CVBasicBlock, nn.Conv2d, nn.BatchNorm2d, nn.ReLU, nn.Identity,
+    validate_conv2_correction(model.conv2_correction, model.block_widths, model.conv2_ranks)
+    allowed = (CifarResNet18, CVBasicBlock, CVResidualConv2, nn.Conv2d, nn.BatchNorm2d, nn.ReLU, nn.Identity,
                nn.Sequential, nn.AdaptiveAvgPool2d, nn.Linear)
     pending, seen, storages, dtype, total = [model], set(), set(), None, 0
     while pending:
@@ -247,7 +294,7 @@ def validate_cv_model(model, *, cpu=False):
         buffers = {"running_mean", "running_var", "num_batches_tracked"} if type(layer) is nn.BatchNorm2d else set()
         if set(layer._parameters) != parameters or set(layer._buffers) != buffers:
             raise ValueError("CV graph contains undeclared parameter or buffer slots")
-        if type(layer) not in (CifarResNet18, CVBasicBlock, nn.Sequential) and layer._modules:
+        if type(layer) not in (CifarResNet18, CVBasicBlock, CVResidualConv2, nn.Sequential) and layer._modules:
             raise ValueError("CV primitive operators cannot contain child modules")
         for value in (*layer._parameters.values(), *layer._buffers.values()):
             if value is None:
@@ -289,25 +336,56 @@ def validate_cv_model(model, *, cpu=False):
         block = model.get_submodule(path)
         width, rank = model.block_widths[index], model.conv2_ranks[index]
         incoming, outgoing, stride = BLOCK_INPUTS[index], BLOCK_OUTPUTS[index], BLOCK_STRIDES[index]
+        correction = model.conv2_correction
+        split = correction is not None and correction[0] == path
+        conv2_type = CVResidualConv2 if split else (nn.Conv2d if rank is None else nn.Sequential)
         _children(block, {"conv1": nn.Conv2d, "bn1": nn.BatchNorm2d, "relu": nn.ReLU,
-                          "conv2": nn.Conv2d if rank is None else nn.Sequential, "bn2": nn.BatchNorm2d,
+                          "conv2": conv2_type, "bn2": nn.BatchNorm2d,
                           **({"downsample": nn.Sequential} if stride != 1 else {})})
         if block.stride != stride or block.relu.inplace is not True:
             raise ValueError("CV block stride or activation changed")
         _conv(block.conv1, incoming, width, stride=stride)
         _bn(block.bn1, width)
         _bn(block.bn2, outgoing)
-        if rank is None:
+        if split:
+            _children(block.conv2, {"base": nn.Sequential, "correction": nn.Sequential})
+            _validate_factors(block.conv2.base, width, rank, outgoing)
+            _validate_factors(block.conv2.correction, width, correction[1], outgoing)
+        elif rank is None:
             _conv(block.conv2, width, outgoing)
         else:
-            _children(block.conv2, {"0": nn.Conv2d, "1": nn.Conv2d})
-            _conv(block.conv2[0], width, rank)
-            _conv(block.conv2[1], rank, outgoing, 1, 1, 0)
+            _validate_factors(block.conv2, width, rank, outgoing)
         if stride != 1:
             _children(block.downsample, {"0": nn.Conv2d, "1": nn.BatchNorm2d})
             _conv(block.downsample[0], incoming, outgoing, 1, stride, 0)
             _bn(block.downsample[1], outgoing)
     return total
+
+
+def _validate_factors(layers, width, rank, outgoing):
+    _children(layers, {"0": nn.Conv2d, "1": nn.Conv2d})
+    _conv(layers[0], width, rank)
+    _conv(layers[1], rank, outgoing, 1, 1, 0)
+
+
+@torch.no_grad()
+def attach_conv2_correction(model, source, specification):
+    """Attach the truncated residual of frozen M0 to an owned compact model."""
+    validate_conv2_correction(specification, model.block_widths, model.conv2_ranks)
+    path, rank = specification
+    block = model.get_submodule(path)
+    base = block.conv2
+    original = source.get_submodule(path).conv2.weight
+    width, outgoing = original.shape[1], original.shape[0]
+    approximation = base[1].weight.flatten(1).double() @ base[0].weight.flatten(1).double()
+    u, singular, vh = torch.linalg.svd(original.flatten(1).double() - approximation, full_matrices=False)
+    with torch.random.fork_rng(devices=[]):
+        correction = _conv_factors(width, rank, outgoing, dtype=original.dtype)
+    correction[0].weight.copy_(vh[:rank].reshape(rank, width, 3, 3))
+    correction[1].weight.copy_((u[:, :rank] * singular[:rank]).reshape(outgoing, rank, 1, 1))
+    correction.requires_grad_(original.requires_grad)
+    block.conv2 = CVResidualConv2(base, correction).train(base.training)
+    model.conv2_correction = specification
 
 
 def validate_cv_state(model, state, prefix=""):
@@ -347,7 +425,7 @@ def select_internal_channels(block, keep_channels):
 
 
 @torch.no_grad()
-def build_compact_block(source, keep, rank):
+def build_compact_block(source, keep, rank, *, spectrum=None):
     """Copy linked Conv/BN coordinates and optionally factor the reduced conv2."""
     if type(source.conv2) is not nn.Conv2d:
         raise ValueError("The CV profile observes a dense frozen source block")
@@ -358,12 +436,11 @@ def build_compact_block(source, keep, rank):
     for name in ("weight", "bias", "running_mean", "running_var"):
         getattr(target.bn1, name).copy_(getattr(source.bn1, name).index_select(0, indices))
     target.bn1.num_batches_tracked.copy_(source.bn1.num_batches_tracked)
-    weight = source.conv2.weight.index_select(1, indices).contiguous()
     if rank is None:
-        target.conv2.weight.copy_(weight)
+        target.conv2.weight.copy_(source.conv2.weight.index_select(1, indices))
     else:
-        # Exact truncated Frobenius SVD, not an activation-weighted method.
-        u, singular, vh = torch.linalg.svd(weight.flatten(1).double(), full_matrices=False)
+        weight = source.conv2.weight
+        u, singular, vh = frozen_conv2_spectrum(weight, keep) if spectrum is None else spectrum
         target.conv2[0].weight.copy_(vh[:rank].reshape(rank, len(keep), 3, 3).to(weight))
         target.conv2[1].weight.copy_((u[:, :rank] * singular[:rank]).reshape(weight.shape[0], rank, 1, 1).to(weight))
     target.bn2.load_state_dict(source.bn2.state_dict(), strict=True)
@@ -371,3 +448,9 @@ def build_compact_block(source, keep, rank):
         target.downsample.load_state_dict(source.downsample.state_dict(), strict=True)
     target.eval()
     return target
+
+
+def frozen_conv2_spectrum(weight, keep):
+    """The full thin Frobenius SVD before any candidate-specific rank cut."""
+    indices = torch.tensor(keep, dtype=torch.int64)
+    return torch.linalg.svd(weight.index_select(1, indices).contiguous().flatten(1).double(), full_matrices=False)

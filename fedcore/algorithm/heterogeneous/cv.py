@@ -1,21 +1,29 @@
 """Closed G1 CV recipes over the existing coupled-channel/SVD interpreter.
 
-PTQ is a deferred post-recovery stage. This module never trains, quantizes a
-stale M0, or turns procedure branches into parallel model execution.
+PTQ is a deferred post-recovery stage. The optional Conv2 correction is a
+local inference branch within one checked replacement.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 import random
+import torch
+from fedcore.algorithm.low_rank.artifacts import ArtifactStoreError, StatisticsStore
 from fedcore.algorithm.low_rank.compression_graph import RuntimeOptions
 from fedcore.algorithm.low_rank.cv_grammar import (
     DenseCV, ChannelPrune, ConvSVD, ChannelPruneSVD, CVScopeGene, CVGenotype,
     compile_cv_genotype, validate_cv_grammar_space)
-from fedcore.algorithm.low_rank.cv_execution import prepare_cv_grammar_space, execute_cv_workflow
+from fedcore.algorithm.low_rank.cv_execution import (
+    CVWorkflowSuccess, _calibration, _source, prepare_cv_grammar_space, execute_cv_workflow)
+from fedcore.algorithm.low_rank.candidate_storage import (
+    CandidateStorageError, capture_inventory, inventory_cost, inventory_fingerprint, storage_guard)
+from fedcore.algorithm.low_rank.grammar_execution import NumericalFailure, ResourceFailure, StructuralInvalid
 from fedcore.algorithm.low_rank.plans import ValidationFailure, Violation, _metadata_only
-from fedcore.algorithm.pruning.sparse.cv_channels import BLOCK_INPUTS, BLOCK_OUTPUTS, BLOCK_PATHS
+from fedcore.algorithm.pruning.sparse.cv_channels import (
+    BLOCK_INPUTS, BLOCK_OUTPUTS, BLOCK_PATHS, attach_conv2_correction, validate_cv_model)
 from .contracts import (Dependency, JoinApplyReplacements, Operation, ParallelDisjoint,
-                        PTQPlacement, Representation, Scope, Sequence, Step, TensorRepresentation, fingerprint, payload)
+                        PTQPlacement, Representation, ResidualSum, Scope, Sequence, Step, TensorRepresentation,
+                        fingerprint, payload)
 
 
 def _failure(code, message):
@@ -28,6 +36,7 @@ class BlockRecipe:
     rank: int | None = None
     ptq: bool = False
     ptq_placement: PTQPlacement | None = field(default=None, metadata={"omit_none": True})
+    correction_rank: int | None = field(default=None, metadata={"omit_none": True})
 
     def __post_init__(self):
         if (type(self.ptq) is not bool or any(v is not None and (type(v) is not int or v < 1)
@@ -35,6 +44,10 @@ class BlockRecipe:
             raise ValueError("Explicit positive channel/rank choices and Boolean PTQ required")
         if self.ptq_placement is not None and (not self.ptq or type(self.ptq_placement) is not PTQPlacement):
             raise ValueError("Explicit placement requires an enabled PTQ step and a typed policy")
+        if self.correction_rank is not None and (
+                type(self.correction_rank) is not int or self.correction_rank < 1 or self.rank is None
+                or self.keep_channels is not None or self.ptq_placement is not None):
+            raise ValueError("Conv2 correction requires full input coordinates, a factorized base and standard PTQ placement")
 
     @property
     def structural(self):
@@ -79,6 +92,11 @@ class HeterogeneousWorkflow:
     ptq_regions: tuple[str, ...]
     deferred_ptq: tuple[Step, ...]
     fingerprint: str
+
+    @property
+    def conv2_correction(self):
+        return next(((g.path, g.recipe.correction_rank) for g in self.genotype.genes
+                     if g.recipe.correction_rank is not None), None)
 
 
 def default_alternatives():
@@ -127,6 +145,7 @@ def validate_space(space):
             or tuple(d.path for d in space.domains) !=
             tuple(d.path for d in space.structural_space.domains)):
         return _failure("ScopeMismatch", "G1 and structural domains must agree")
+    correction_domains = 0
     for domain, base in zip(space.domains, space.structural_space.domains):
         if (type(domain.alternatives) is not tuple or not 1 <= len(domain.alternatives) <= 64
                 or any(type(c) is not BlockRecipe for c in domain.alternatives)
@@ -134,10 +153,17 @@ def validate_space(space):
                 or any(type(c) is not BlockRecipe or c.structural not in base.alternatives for c in domain.alternatives)):
             return _failure("InvalidDomain", "Closed distinct G1 alternatives required")
         allowed_targets = {domain.path + ".conv1", domain.path + ".conv2"}
+        correction_domains += int(any(recipe.correction_rank is not None for recipe in domain.alternatives))
         for recipe in domain.alternatives:
+            if recipe.correction_rank is not None:
+                width = BLOCK_OUTPUTS[BLOCK_PATHS.index(domain.path)]
+                if (recipe.rank + recipe.correction_rank) * (10 * width) >= 9 * width ** 2:
+                    return _failure("CorrectionStorage", "Both Conv2 branches together must use less storage than dense Conv2")
             if recipe.ptq_placement is not None and not allowed_targets.issuperset(
                     recipe.ptq_placement.omit_output_qdq):
                 return _failure("InvalidPTQPlacement", "Every target must belong to its PTQ block")
+    if correction_domains > 1:
+        return _failure("CorrectionScope", "Only one domain may offer Conv2 correction branches")
     return None
 
 
@@ -179,8 +205,10 @@ def genotype_from_payload(value, space):
             placement = None
             if "ptq_placement" in recipe:
                 placement = PTQPlacement.from_payload(recipe.pop("ptq_placement"))
-            if set(recipe) != {"keep_channels", "rank", "ptq"}:
+            if set(recipe) - {"correction_rank"} != {"keep_channels", "rank", "ptq"}:
                 raise ValueError("Malformed complete recipe")
+            if "correction_rank" in recipe and type(recipe["correction_rank"]) is not int:
+                raise ValueError("A declared correction rank must be an integer")
             genes.append(HeterogeneousGene(item["aliases"][0], BlockRecipe(**recipe, ptq_placement=placement)))
         return normalize_genotype(HeterogeneousGenotype(tuple(genes)), space)
     except (ValueError, TypeError, KeyError):
@@ -235,6 +263,9 @@ def compile_genotype(genotype, space):
         if gene.recipe.rank is not None:
             target = replace(previous, kind=Representation.FACTORS, rank=gene.recipe.rank)
             steps.append(Step(Operation.SVD, previous, target, dependency)); previous = target
+        residual = None
+        if gene.recipe.correction_rank is not None:
+            residual = ResidualSum(previous, replace(previous, rank=gene.recipe.correction_rank))
         if gene.recipe.ptq:
             target = replace(previous, kind=Representation.QDQ, storage_dtype="int8", accumulator_dtype="int32")
             # This symbolic predecessor is rebound to the actual recovered tensor
@@ -244,7 +275,7 @@ def compile_genotype(genotype, space):
             deferred.append(Step(Operation.PTQ, previous, target, current, gene.recipe.ptq_placement))
             regions.append(gene.path)
         branches.append(Scope(gene.path, Sequence(tuple(steps)), source, (gene.path,), (gene.path,),
-                              (BLOCK_INPUTS[index], outgoing)))
+                              (BLOCK_INPUTS[index], outgoing), residual))
     procedure = JoinApplyReplacements(ParallelDisjoint(tuple(branches), source), identity + ":float_join")
     return HeterogeneousWorkflow(space, normalized, base, procedure, tuple(regions), tuple(deferred), identity)
 
@@ -256,19 +287,67 @@ def validate_workflow(workflow):
     return None if expected == workflow else _failure("WorkflowBindingMismatch", "Recompilation changed workflow dependencies")
 
 
-def execute_float_workflow(model, calibration, workflow):
+def execute_float_workflow(model, calibration, workflow, *, frozen_statistics=None):
+    """Execute an owned graph, optionally sharing an explicit frozen source store."""
+    if frozen_statistics is None:
+        return _execute_float(model, calibration, workflow)
+    if type(frozen_statistics) is not StatisticsStore:
+        return StructuralInvalid(_failure("StatisticsStoreType", "An owned StatisticsStore is required").violations)
+    try:
+        with frozen_statistics._transaction() as transaction:
+            result = _execute_float(model, calibration, workflow, transaction)
+            if type(result) is not CVWorkflowSuccess:
+                transaction.rollback()
+            return result
+    except ArtifactStoreError as error:
+        return ResourceFailure(error.violations[0].code, str(error))
+
+
+def _execute_float(model, calibration, workflow, transaction=None):
     failure = validate_workflow(workflow)
     if failure is not None:
-        from fedcore.algorithm.low_rank.grammar_execution import StructuralInvalid
         return StructuralInvalid(failure.violations)
-    result = execute_cv_workflow(model, calibration, workflow.structural_workflow)
-    from fedcore.algorithm.low_rank.cv_execution import CVWorkflowSuccess
+    if workflow.conv2_correction is not None:
+        path, rank = workflow.conv2_correction
+        width = BLOCK_OUTPUTS[BLOCK_PATHS.index(path)]
+        space = workflow.space.structural_space
+        try:
+            base_workspace = max(block.solver_workspace_bytes for block in workflow.structural_workflow.blocks)
+            storage_guard(6 * space.source_storage_bytes + base_workspace + 4 * rank * 10 * width,
+                          space.options.max_peak_bytes)
+        except CandidateStorageError as error:
+            return ResourceFailure(error.violations[0].code, str(error))
+    result = execute_cv_workflow(model, calibration, workflow.structural_workflow, _statistics_transaction=transaction)
     if type(result) is CVWorkflowSuccess:
         evidence = dict(result.evidence)
+        if workflow.conv2_correction is not None:
+            try:
+                attach_conv2_correction(result.model, model, workflow.conv2_correction)
+                validate_cv_model(result.model, cpu=True)
+                inventory = capture_inventory(result.model)
+                expected_bytes = result.evidence["storage_bytes"] + 4 * rank * 10 * width
+                if inventory_cost(inventory, "bytes") != expected_bytes:
+                    raise ValueError("Physical correction weights differ from the checked factor reserve")
+                evidence.update(storage_bytes=expected_bytes, conv2_correction=list(workflow.conv2_correction))
+                result = replace(result, inventory=inventory)
+            except (ValueError, RuntimeError) as error:
+                return NumericalFailure("Conv2CorrectionFailed", str(error))
         evidence.update(heterogeneous_workflow_fingerprint=workflow.fingerprint,
                         structural_representation_fingerprint=fingerprint(result.model.representation_config()))
         result.model._fedcore_method_evidence = evidence
         from fedcore.tools.registry.checkpoint_manager import CheckpointManager
-        checkpoint = CheckpointManager(None).serialize_to_bytes(result.model)
+        manager = CheckpointManager(None)
+        checkpoint = manager.serialize_to_bytes(result.model)
+        if workflow.conv2_correction is not None:
+            with torch.random.fork_rng(devices=[]):
+                restored = manager.deserialize_from_bytes(checkpoint, device="cpu")
+            if (restored.representation_config() != result.model.representation_config()
+                    or inventory_fingerprint(capture_inventory(restored)) != inventory_fingerprint(result.inventory)):
+                return NumericalFailure("Conv2CheckpointMismatch", "The correction did not survive independent restoration")
+            space = workflow.space.structural_space
+            if (_source(model) != (space.source.fingerprint, space.source_storage_fingerprint, space.source_storage_bytes)
+                    or _calibration(calibration) != space.calibration.fingerprint):
+                return StructuralInvalid(
+                    _failure("SourceMutation", "Source changed while initializing the Conv2 correction").violations)
         return replace(result, checkpoint_bytes=checkpoint, evidence=evidence)
     return result
