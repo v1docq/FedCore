@@ -275,7 +275,8 @@ def execute_stages(model, calibration, graph, store, *, phase_callback=None):
                                     return _weighted_observe(work, layer, descriptor, working, passports, memory)
                                 reserve = psutil.Process(os.getpid()).memory_info().rss + 64 * 1024**2
                                 rows = _collect_rows(work, layer, working, batch_size=options.batch_size,
-                                    workspace=options.max_workspace_bytes, peak=options.max_peak_bytes, reserve=reserve)
+                                    workspace=options.max_workspace_bytes, peak=options.max_peak_bytes, reserve=reserve,
+                                    clone_inputs=False)
                                 memory.peak_floor = max(memory.peak_floor, reserve + 2 * rows.numel() * rows.element_size())
                                 # _selected_rows casts to float64 and its abs /
                                 # weighted reduction can coexist with raw rows.

@@ -419,6 +419,18 @@ def test_attention_inner_activation_reservation_does_not_assume_residual_width(m
         profiles.transform_slicegpt(source, tokens, SliceGPT(max_peak_bytes=32 * 1024 * 1024))
 
 
+def test_verification_attention_is_budgeted_before_execution(monkeypatch):
+    source = _model()
+    spec = SliceGPT(max_peak_bytes=1024 * 1024)
+    profiles.plan_slicegpt(source, spec, _data())
+    monkeypatch.setattr(profiles, "_initial_rotation_gate",
+                        lambda *args: pytest.fail("verification ran before admission"))
+    # Even a single float64 attention matrix exceeds the limit.
+    probes = torch.zeros(1, 512, dtype=torch.long)
+    with pytest.raises(profiles.SliceGPTProfileError, match="attention reservation"):
+        profiles.transform_slicegpt(source, _data(), spec, verification_inputs=probes)
+
+
 def test_checkpoint_semantic_validation_rejects_undeclared_live_kv_retie():
     model = profiles.transform_slicegpt(_model(), _data(), SliceGPT(widths=(4,) * 5)).model
     state = deepcopy(model.state_dict())
@@ -431,12 +443,21 @@ def test_checkpoint_semantic_validation_rejects_undeclared_live_kv_retie():
         restored.validate_checkpoint_state(state)
 
 
-@pytest.mark.parametrize("alias_kind", ["parameters", "buffers"])
+@pytest.mark.parametrize("alias_kind", ["parameters", "buffers", "storage"])
 def test_checkpoint_manager_rejects_injected_alias_metadata(tmp_path, alias_kind):
     from fedcore.tools.registry.checkpoint_manager import CheckpointError, CheckpointManager
     source = _model()
     manager = CheckpointManager(str(tmp_path / "registry"), auto_cleanup=False)
     payload = torch.load(io.BytesIO(manager.serialize_to_bytes(source)), weights_only=True)
+    restored = manager.restore(payload)
+    torch.testing.assert_close(restored(_data()[0]), source(_data()[0]), rtol=0, atol=0)
+    if alias_kind == "storage":
+        state = payload["state_dict"]
+        state["blocks.0.consumer.v_proj.weight"] = state["blocks.0.consumer.k_proj.weight"].view_as(
+            state["blocks.0.consumer.v_proj.weight"])
+        with pytest.raises(CheckpointError, match="Invalid P5 architecture state"):
+            manager.restore(payload)
+        return
     if alias_kind == "parameters":
         paths = ("blocks.0.consumer.k_proj.weight", "blocks.0.consumer.v_proj.weight")
         key = "parameter_aliases"

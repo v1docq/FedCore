@@ -472,3 +472,20 @@ def test_source_evidence_labels_reconstruction_and_defers_asr_metrics():
     assert evidence["training_performed"] is False
     assert evidence["initialized_from_scratch"] is True
     assert "cer" not in evidence and "speedup" not in evidence
+
+
+def test_direct_assign_rejects_shared_projection_storage_before_loading():
+    model = build_lrt(tiny(k_rank=2)).model
+    state = deepcopy(model.state_dict())
+    key = "blocks.0.attention.k_proj.0.encoder.weight"
+    value = "blocks.0.attention.v_proj.0.encoder.weight"
+    state[value] = state[key].view_as(state[value])
+    state["embedding.weight"].zero_()
+    before = deepcopy(model.state_dict())
+    with pytest.raises(LRTProfileError, match="shared"):
+        model.load_state_dict(state, assign=True)
+    for name, tensor in model.state_dict().items():
+        assert torch.equal(tensor, before[name])
+    state[value] = state[value].clone()
+    model.load_state_dict(state, assign=True)
+    assert model.state_dict()[key].data_ptr() != model.state_dict()[value].data_ptr()
