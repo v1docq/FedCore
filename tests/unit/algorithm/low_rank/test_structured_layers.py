@@ -135,3 +135,12 @@ def test_grouped_padding_value_retained_but_padding_lookup_has_no_gradient():
     torch.testing.assert_close(value,dense[[0]])
     value.sum().backward()
     assert all(p.grad is None or not bool(torch.count_nonzero(p.grad)) for p in table.parameters())
+
+
+def test_traced_grouped_embedding_rejects_invalid_tokens():
+    table, _ = grouped_table()
+    traced = torch.jit.trace(table, torch.tensor([0, 1, 2]))
+    torch.testing.assert_close(traced(torch.tensor([2, 0])), table(torch.tensor([2, 0])))
+    for ids in (torch.tensor([-1]), torch.tensor([table.num_embeddings]), torch.tensor([1.5])):
+        with pytest.raises((RuntimeError, torch.jit.Error)):
+            traced(ids)

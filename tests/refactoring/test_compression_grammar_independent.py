@@ -734,9 +734,11 @@ def test_source_storage_provenance_refuses_stale_workflow_and_rebinds_every_depe
     assert outcome.violations and all(item.code and item.path for item in outcome.violations)
     rebound = prepare_grammar_space(model, data, alternatives={"0": (WeightedChoice(1),)})
     assert type(rebound) is GrammarSpace
-    # state_dict-based provenance alone cannot detect any of the three changes.
-    assert rebound.source == workflow.space.source
-    assert rebound != workflow.space
+    assert rebound.source_storage_fingerprint != workflow.space.source_storage_fingerprint
+    if change == "nonpersistent_value":
+        assert rebound.source.fingerprint != workflow.space.source.fingerprint
+    else:
+        assert rebound.source == workflow.space.source
     fresh = compile_genotype(workflow.genotype, rebound)
     assert fresh.genotype == workflow.genotype
     assert not _workflow_oracle(workflow).intersection(_workflow_oracle(fresh))

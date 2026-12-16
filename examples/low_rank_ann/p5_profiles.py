@@ -72,6 +72,13 @@ def _train(model, tokens, *, packed=False):
     return dict(evidence, changed_parameters=changed, changed_parameter_count=len(changed))
 
 
+def _validation_metrics(loss, packed):
+    # The encoder sees all targets in reverse order, including future tokens.
+    return dict(validation_next_token_ce=None if packed else loss,
+                validation_full_target_reconstruction_ce=loss if packed else None,
+                encoder_input='full_reversed_target' if packed else None)
+
+
 def _persist(output, name, result, validation, *, packed=False, source=None, training=None):
     root = output / name
     root.mkdir(exist_ok=True)
@@ -92,7 +99,7 @@ def _persist(output, name, result, validation, *, packed=False, source=None, tra
         deployed = torch.jit.load(stream)
     torch.testing.assert_close(deployed(export_input[:1]), export_graph(export_input[:1]))
     report = dict(result.evidence, case=name, training=training,
-        validation_next_token_ce=loss, validation_source_logit_mse=mse,
+        **_validation_metrics(loss, packed), validation_source_logit_mse=mse,
         validation_data_sha256=_hash(validation), checkpoint_bytes=checkpoint.stat().st_size,
         artifact_bytes=artifact.stat().st_size,
         export_contract=('fixed [batch,2,tokens] source/decoder input' if packed else 'fixed token tensor input'),
@@ -151,6 +158,8 @@ def run(output):
         'parameters': row.get('parameters_after', row.get('costs', {}).get('parameter_count')),
         'tensor_bytes': row.get('tensor_bytes_after', row.get('costs', {}).get('tensor_bytes')),
         'validation_next_token_ce': row['validation_next_token_ce'],
+        'validation_full_target_reconstruction_ce': row['validation_full_target_reconstruction_ce'],
+        'encoder_input': row['encoder_input'],
         'validation_source_logit_mse': row['validation_source_logit_mse'],
         'training_updates': 0 if row['training'] is None else row['training']['training_steps']}
         for row in reports]

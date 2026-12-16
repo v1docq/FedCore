@@ -168,16 +168,21 @@ def test_tampered_graph_refused_before_copy_hooks_or_solver(monkeypatch, mutatio
     assert error.value.violations[0].code
 
 
-@pytest.mark.parametrize("change", ["weights", "upstream_config", "data"])
+@pytest.mark.parametrize("change", ["weights", "upstream_config", "nonpersistent_buffer", "data"])
 def test_stale_source_rejected_without_effects(monkeypatch, change):
     from fedcore.algorithm.low_rank import execution
     model, data = _model(), _input()
+    if change == "nonpersistent_buffer":
+        model[1] = nn.BatchNorm1d(4).double().eval()
+        model[1].register_buffer("running_mean", torch.zeros_like(model[1].running_mean), persistent=False)
     graph = prepare_fixed_graph(model, data, rank=1)
     if change == "weights":
         with torch.no_grad():
             model[0].weight.add_(.125)
     elif change == "upstream_config":
         model[1].negative_slope = .8
+    elif change == "nonpersistent_buffer":
+        model[1].running_mean[0] = 2.
     else:
         data = data + .125
     monkeypatch.setattr(execution, "deepcopy", _forbid)
