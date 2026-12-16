@@ -48,10 +48,23 @@ class CifarTrainingData:
     mean = (.4914,.4822,.4465)
     std = (.2023,.1994,.2010)
 
-    def __init__(self, root, *, split_seed=20261102):
+    def __init__(self, root, *, split_seed=20261102, train_integrity_only=False):
         import numpy as np
         from torchvision.datasets import CIFAR10
-        data = CIFAR10(root,train=True,download=False)
+        if type(train_integrity_only) is not bool:
+            raise TypeError("The training integrity mode must be explicit")
+        dataset = CIFAR10
+        if train_integrity_only:
+            from pathlib import Path
+            from torchvision.datasets.utils import check_integrity
+
+            class TrainOnlyCIFAR10(CIFAR10):
+                def _check_integrity(self):
+                    return all(check_integrity(str(Path(self.root) / self.base_folder / name), md5)
+                               for name, md5 in self.train_list)
+
+            dataset = TrainOnlyCIFAR10
+        data = dataset(root,train=True,download=False)
         self.images = np.asarray(data.data)
         self.labels = np.asarray(data.targets,dtype=np.int64)
         if self.images.shape != (50000,32,32,3) or self.images.dtype != np.uint8:

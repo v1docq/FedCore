@@ -116,7 +116,7 @@ class WindowsJob:
     """
     commit_limit_bytes = 6 * 1024**3
 
-    def __init__(self, command, cwd, stdout, stderr):
+    def __init__(self, command, cwd, stdout, stderr, *, env=None):
         from ctypes import wintypes as w
         import msvcrt
         k = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -157,8 +157,11 @@ class WindowsJob:
         attributes = None; attributes_initialized = False
         info = PROCESS_INFORMATION()
         try:
-            limit = EXTENDED_LIMIT(); limit.BasicLimitInformation.LimitFlags = 0x2000 | 0x200  # KILL_ON_JOB_CLOSE | JOB_MEMORY
-            limit.JobMemoryLimit = self.commit_limit_bytes
+            limit = EXTENDED_LIMIT()
+            limit.BasicLimitInformation.LimitFlags = 0x2000  # KILL_ON_JOB_CLOSE
+            if self.commit_limit_bytes is not None:
+                limit.BasicLimitInformation.LimitFlags |= 0x200  # JOB_MEMORY
+                limit.JobMemoryLimit = self.commit_limit_bytes
             if not k.SetInformationJobObject(self.handle, 9, ctypes.byref(limit), ctypes.sizeof(limit)):
                 raise ctypes.WinError(ctypes.get_last_error())
             size = ctypes.c_size_t()
@@ -180,10 +183,17 @@ class WindowsJob:
                 startup.StartupInfo.dwFlags = 0x100; startup.lpAttributeList = ctypes.addressof(attributes)
                 startup.StartupInfo.hStdInput, startup.StartupInfo.hStdOutput, startup.StartupInfo.hStdError = handles
                 flags = 0x00080000 | 0x00000004 | 0x08000000  # EXTENDED_STARTUPINFO | SUSPENDED | NO_WINDOW
-                ok = k.CreateProcessW(None, ctypes.create_unicode_buffer(subprocess.list2cmdline(command)), None, None, True,
-                                      flags, None, str(cwd), ctypes.byref(startup), ctypes.byref(info))
-                for stream in (stdout, stderr):
-                    os.set_handle_inheritable(msvcrt.get_osfhandle(stream.fileno()), False)
+                environment = None
+                if env is not None:
+                    flags |= 0x00000400  # CREATE_UNICODE_ENVIRONMENT
+                    pairs = sorted(env.items(), key=lambda item: item[0].upper())
+                    environment = ctypes.create_unicode_buffer("\0".join(f"{key}={value}" for key, value in pairs) + "\0")
+                try:
+                    ok = k.CreateProcessW(None, ctypes.create_unicode_buffer(subprocess.list2cmdline(command)), None, None, True,
+                                          flags, environment, str(cwd), ctypes.byref(startup), ctypes.byref(info))
+                finally:
+                    for stream in (stdout, stderr):
+                        os.set_handle_inheritable(msvcrt.get_osfhandle(stream.fileno()), False)
                 if not ok:
                     raise ctypes.WinError(ctypes.get_last_error())
             self.process, self.pid = info.hProcess, info.dwProcessId
@@ -216,6 +226,24 @@ class WindowsJob:
         if not self.k.GetExitCodeProcess(self.process, ctypes.byref(code)):
             raise ctypes.WinError(ctypes.get_last_error())
         return None if code.value == 259 else code.value
+
+    def terminate(self):
+        if not self.k.TerminateJobObject(self.handle, 125):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def active_count(self):
+        """Ask the kernel for active membership, independently of PID sampling."""
+        from ctypes import wintypes as w
+        class BASIC_ACCOUNTING(ctypes.Structure):
+            _fields_ = [(name, ctypes.c_int64) for name in ("TotalUserTime", "TotalKernelTime",
+                        "ThisPeriodTotalUserTime", "ThisPeriodTotalKernelTime")] + [
+                (name, w.DWORD) for name in ("TotalPageFaultCount", "TotalProcesses",
+                                             "ActiveProcesses", "TotalTerminatedProcesses")]
+        accounting = BASIC_ACCOUNTING()
+        if not self.k.QueryInformationJobObject(self.handle, 1, ctypes.byref(accounting),
+                                               ctypes.sizeof(accounting), None):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return accounting.ActiveProcesses
 
     def close(self):
         if self.handle:
