@@ -110,7 +110,10 @@ class BaseQuantizer(BaseCompressionModel):
                 if max_steps is not None and steps>=max_steps:break
                 if self.stage_ledger is not None:self.stage_ledger.checkpoint('qat_train',training_steps=1)
                 optimizer.zero_grad()
-                loss=criterion(self.quant_model(features.cpu()),target.cpu())
+                prediction, target = self.quant_model(features.cpu()), target.cpu()
+                if isinstance(criterion, nn.MSELoss) and prediction.shape != target.shape:
+                    raise ValueError('MSE prediction and target shapes must match')
+                loss = criterion(prediction, target)
                 if loss.ndim!=0 or not torch.isfinite(loss):raise ValueError('QAT requires a finite scalar training loss')
                 loss.backward();optimizer.step();steps+=1
                 self.history['train_loss'].append(float(loss.detach()))

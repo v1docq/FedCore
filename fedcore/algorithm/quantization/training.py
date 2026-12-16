@@ -119,7 +119,11 @@ def recover_quantized_factors(model,paths,*,training_batches,steps=2,learning_ra
             for index in range(steps):
                 ledger.checkpoint('factor_recovery_train',training_steps=1)
                 x,y=batches[index%len(batches)]
-                optimizer.zero_grad();loss=(stage.model(x)-y).square().mean()
+                optimizer.zero_grad()
+                prediction = stage.model(x)
+                if prediction.shape != y.shape:
+                    raise ValueError('MSE prediction and target shapes must match')
+                loss = (prediction - y).square().mean()
                 if not bool(torch.isfinite(loss)):raise ValueError('Nonfinite recovery loss')
                 loss.backward();optimizer.step()
             changed=tuple(name for name,p in stage.model.named_parameters() if name in before and not torch.equal(before[name],p.detach()))

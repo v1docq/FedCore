@@ -36,6 +36,28 @@ def test_regional_base_quantizer_conversion_real_updates_backend_storage_and_loa
     assert isinstance(repeated,StructuralInvalid)
 
 
+@pytest.mark.parametrize("stage", ["qat", "recovery"])
+def test_mse_training_rejects_cross_sample_broadcast_before_sgd(stage, monkeypatch):
+    x = torch.eye(2)
+    target = torch.tensor([0., 1.])
+    model = nn.Sequential(nn.Linear(2, 1))
+    if stage == "recovery":
+        x, target = x.double(), target.double()
+        model = nn.Sequential(PortableQuantizedFactorLinear.from_factors(
+            torch.ones(1, 1), torch.ones(1, 2),
+            left_spec=QuantizedTensorSpec(8), right_spec=QuantizedTensorSpec(8)))
+    before = deepcopy(model.state_dict())
+    ledger = ResourceLedger()
+    monkeypatch.setattr(torch.optim.SGD, "step", lambda *_: pytest.fail("Broadcast loss reached SGD"))
+    if stage == "qat":
+        result = execute_backend_stage(model, BackendStageSpec("qat", ("0",), training_steps=1),
+            calibration_batches=(x,), training_batches=((x, target),), ledger=ledger)
+    else:
+        result = recover_quantized_factors(model, ("0",), training_batches=((x, target),), steps=1, ledger=ledger)
+    assert isinstance(result, NumericalFailure) and "shapes must match" in result.message
+    assert all(torch.equal(value, model.state_dict()[key]) for key, value in before.items())
+
+
 def test_qat_training_budget_failure_charged():
     model=nn.Sequential(nn.Linear(3,2))
     x,y=torch.randn(4,3),torch.randn(4,2)
