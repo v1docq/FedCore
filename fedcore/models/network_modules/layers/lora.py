@@ -73,7 +73,10 @@ class LoRALayer(nn.Module):
 
     def get_delta_weight(self,adapter):
         base=self.base_layer
-        if isinstance(base,nn.Embedding):delta=self.lora_embedding_A[adapter]@self.lora_embedding_B[adapter]
+        if isinstance(base,nn.Embedding):
+            delta = self.lora_embedding_A[adapter] @ self.lora_embedding_B[adapter]
+            if base.padding_idx is not None:
+                delta[base.padding_idx] = 0
         else:
             a=self.lora_A[adapter].weight;b=self.lora_B[adapter].weight
             if isinstance(base,nn.Conv2d):
@@ -103,6 +106,18 @@ class LoRALayer(nn.Module):
         with torch.no_grad():self.base_layer.weight.copy_(self._merge_snapshot)
         self._merge_snapshot=None;self.merged_adapters=[]
 
+    def state_dict(self, *args, **kwargs):
+        """Store the unmerged base alongside its adapters without changing live weights."""
+        state = super().state_dict(*args, **kwargs)
+        if self.merged:
+            prefix = kwargs.get('prefix', args[1] if len(args) > 1 else '')
+            state[prefix + 'base_layer.weight'] = self._merge_snapshot.clone()
+        return state
+
+    def _load_from_state_dict(self, *args, **kwargs):
+        self.unmerge()
+        super()._load_from_state_dict(*args, **kwargs)
+
     def forward(self,x,*args,**kwargs):
         if kwargs.get('adapter_names') is not None:raise ValueError('Mixed adapter batches are unsupported')
         if self.merged and self.training:raise ValueError('Unmerge before training')
@@ -113,6 +128,8 @@ class LoRALayer(nn.Module):
             if isinstance(self.base_layer,nn.Embedding):
                 update=F.embedding(x,self.lora_embedding_A[adapter],padding_idx=self.base_layer.padding_idx,
                                    scale_grad_by_freq=self.base_layer.scale_grad_by_freq)@self.lora_embedding_B[adapter]
+                if self.base_layer.padding_idx is not None:
+                    update = update.masked_fill((x == self.base_layer.padding_idx).unsqueeze(-1), 0)
                 update=self.lora_dropout[adapter](update)
             else:update=self.lora_B[adapter](self.lora_A[adapter](self.lora_dropout[adapter](x)))
             result=result+update*self.scaling[adapter]

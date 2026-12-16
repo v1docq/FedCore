@@ -10,7 +10,28 @@ import json
 import math
 import os
 from pathlib import Path
+import subprocess
 import time
+
+
+_HISTORICAL_CNN_REVISION = "8cfa54d2abdc1e56fc3dbbd457a06588fe4d6e52"
+_HISTORICAL_CNN_SHA256 = {
+    41: "53e85db1a7850d75757640322fa3ad3f5ae9dfd69b509c7bfb39c7c24a9434c5",
+    42: "cbf3825eb7417ea28a9bce3f96ec54154ef1393d6769527261447c93c34e8ca6",
+    43: "d3697579726656d526add57e2af1953151f03db3f893a02f24f46356c5afb011",
+}
+
+
+def _historical_cnn(repo, seed):
+    record = f"{_HISTORICAL_CNN_REVISION}:docs/svd_compression/results/local-2026-10-13/runs/cnn-seed-{seed}.json"
+    try:
+        raw = subprocess.check_output(("git", "cat-file", "blob", record), cwd=repo, stderr=subprocess.PIPE, timeout=5)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ValueError(f"Archived DigitsCNN evidence unavailable for seed {seed}; fetch PR #140 history") from error
+    digest = hashlib.sha256(raw).hexdigest()
+    if digest != _HISTORICAL_CNN_SHA256[seed]:
+        raise ValueError(f"Archived DigitsCNN evidence changed for seed {seed}")
+    return record, digest, json.loads(raw)["data"]
 
 
 def read_json(path):
@@ -56,13 +77,12 @@ def _prepare(job):
         raise PackageFatal("Unexpected sklearn Digits source dimensions")
     historical = {}
     for seed in (41, 42, 43):
-        path = Path(job["repo"]) / f"docs/svd_compression/results/local-2026-10-13/runs/cnn-seed-{seed}.json"
-        old = read_json(path)
-        old_data = old["data"]
+        check_deadline(job)
+        record, digest, old_data = _historical_cnn(job["repo"], seed)
         if (old_data["metadata"]["data_sha256"] != metadata["raw_features_sha256"]
                 or old_data["metadata"]["target_sha256"] != digest(y)):
             raise PackageFatal("Historical DigitsCNN and current raw source disagree")
-        historical[seed] = {"path": str(path), "sha256": _sha(path), "roles": old_data["roles"]}
+        historical[seed] = {"path": record, "sha256": digest, "roles": old_data["roles"]}
     initial = fresh_model(job)
     identity = model_identity(initial)
     passports = []
@@ -228,7 +248,7 @@ def _evaluate_job(job):
     trace_path = Path(job["directory"]) / "search-trace.jsonl"
     if kind == "finalize":
         return _finalize(bounded, source, space, evaluator)
-    search, reason = None, "catalog_exhausted"
+    search, reason, partial = None, "catalog_exhausted", False
     try:
         if kind == "admission":
             for genotype in ADMISSION_GENOTYPES:
@@ -280,12 +300,14 @@ def _evaluate_job(job):
             raise PackageFatal(f"Unknown Digits evaluation job: {kind}")
     except DigitsDeadline:
         reason = "time_budget"
+        partial = kind in ("admission", "oracle")
     if search is not None:
         search = {key: value for key, value in search.items() if key not in ("best_genotypes", "finite_archive", "trace")}
         search["stop_reason"] = reason
     return {"model_seed": source.seed, "split_seed": source.seed, "search_seed": job.get("search_seed"),
         "budget": job.get("budget"), "mode": job.get("mode"), "deadline": deadline,
         "search": search, "stop_reason": reason, "evaluations": evaluator.rows,
+        "partial": partial,
         "complete_catalog": kind == "oracle" and len(evaluator.rows) == 440,
         "source_manifest_sha256": _sha(_source_dir(job) / "manifest.json"),
         "evaluation_context_sha256": evaluator.context_sha256}
