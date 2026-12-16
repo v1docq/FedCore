@@ -125,6 +125,9 @@ class OnetimeRankPruner(BaseHook):
                                        strategy=strategy,
                                        module_name=name)
                 module.compose_weight_for_inference()
+                # Both pruning and composition replace Parameters. Rebind the
+                # trainer's optimizer before the next epoch starts.
+                self.model._structure_changed__ = True
 
 
 class DynamicRankPruner(BaseHook):

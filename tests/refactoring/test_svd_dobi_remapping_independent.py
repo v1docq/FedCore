@@ -5,6 +5,7 @@ The dense decoder below uses only named payload values and scalar indexing.
 """
 from collections import OrderedDict
 from copy import deepcopy
+import hashlib
 import io
 import math
 import types
@@ -190,7 +191,7 @@ def test_checkpoint_refuses_aliases_between_independent_remap_components(group):
 
 
 @pytest.mark.parametrize("corruption", ["scale_dtype", "scale_overflow", "compute_underflow",
-                                        "tail_nan", "code_range", "bias_overflow"])
+                                        "tail_nan", "code_range", "bias_overflow", "unexpected_key"])
 def test_invalid_incoming_state_is_checked_before_any_tensor_assignment(corruption):
     layer = RemappedLinear(2, 3, 2, tail_dtype="float64", scale_dtype="float64", bias_dtype="float64")
     before = deepcopy(layer.state_dict())
@@ -207,6 +208,8 @@ def test_invalid_incoming_state_is_checked_before_any_tensor_assignment(corrupti
         state["tail"][0,0] = math.nan
     elif corruption == "code_range":
         state["right_codes"][0,0] = -128
+    elif corruption == "unexpected_key":
+        state["extra"] = torch.zeros(1)
     else:
         state["bias"].fill_(1e100)
     state = OrderedDict(reversed(list(state.items())))
@@ -359,3 +362,77 @@ def test_script_retains_finite_input_guards_and_dynamic_leading_dimensions():
         scripted(torch.full((2,3),math.nan,dtype=torch.float64))
     with pytest.raises(torch.jit.Error,match="compatible"):
         scripted(torch.ones(2,4,dtype=torch.float64))
+
+
+def test_inplace_calibration_replay_uses_unmodified_batches():
+    calibration = torch.tensor([[-2., 1.], [1., -4.], [-1., -2.], [2., 3.]], dtype=torch.float64)
+    hashes = [hashlib.sha256(batch.numpy().tobytes()).hexdigest() for batch in calibration.split(2)]
+
+    def export(inplace):
+        linear = nn.Linear(2, 2, bias=False, dtype=torch.float64)
+        with torch.no_grad():
+            linear.weight.copy_(torch.eye(2))
+        source = nn.Sequential(nn.LeakyReLU(0.1, inplace=inplace), linear)
+        objective = prepare_dobi(source, ["1"], DobiSVD(remapping="symmetric_int8_v1",
+            remap_scale_dtype="float64", remap_compute_dtype="float64"))
+        with torch.no_grad():
+            objective.layers["1"].k.fill_(2)
+        inputs = calibration.clone()
+        report = objective.finalize(objective.model, inputs, 2)
+        assert torch.equal(inputs, calibration)
+        assert report["calibration_batch_sha256"] == hashes
+        return report["end_to_end_calibrated_output_error"]
+
+    expected = export(False)
+    assert expected["mse"] == 0
+    assert export(True) == expected
+
+
+@pytest.mark.parametrize("location", ["layer", "container"])
+def test_remapped_save_rejects_state_hooks_before_execution(location):
+    layer = RemappedLinear(3, 5, 2)
+    model = nn.Sequential(layer)
+    target = layer if location == "layer" else model
+    before = deepcopy(layer.state_dict())
+
+    def change_scale(module, state, prefix, metadata):
+        state["0.left_scale"].mul_(2)
+        pytest.fail("state_dict hook ran before validation")
+
+    handle = target._register_state_dict_hook(change_scale)
+    try:
+        with pytest.raises(CheckpointError, match="hook"):
+            CheckpointManager("unused", auto_cleanup=False).serialize_to_bytes(model)
+    finally:
+        handle.remove()
+    assert_state_identical(layer, before)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_remapped_shape_mismatch_rejected_before_allocation(monkeypatch, nested):
+    layer = RemappedLinear(3, 5, 2)
+    manager, payload = payload_for(nn.Sequential(layer) if nested else layer)
+    description = payload["architecture"]
+    if nested:
+        description = description["children"]["0"]
+    description["config"]["out_features"] = 10 ** 9
+    zeros = torch.zeros
+
+    def bounded_zeros(size, *args, **kwargs):
+        if (size if isinstance(size, int) else math.prod(size)) >= 10 ** 8:
+            pytest.fail("allocated based on unverified dimensions")
+        return zeros(size, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "zeros", bounded_zeros)
+    with pytest.raises(CheckpointError, match="RemappedLinear"):
+        manager.restore(payload)
+
+
+def test_remapped_non_strict_load_keeps_valid_updates():
+    layer = RemappedLinear(2, 3, 2)
+    state = deepcopy(layer.state_dict())
+    state["left_codes"].fill_(17)
+    state["extra"] = torch.zeros(1)
+    result = layer.load_state_dict(state, strict=False)
+    assert result.unexpected_keys == ["extra"]
+    assert torch.equal(layer.left_codes, state["left_codes"])

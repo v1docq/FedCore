@@ -215,7 +215,7 @@ class ARSObjective:
         self.total, self.immutable = total, immutable
         self.completed_updates = self.calls = 0
         self.active = self.finalized = False
-        self._pending = None
+        self._pending = self._step_hook = None
         self.evidence = {
             "objective": "ars_observed_loss_parameter_budget_singular_alignment",
             "source": deepcopy(ARS_SOURCE), "loss": spec.loss, "reduction": spec.reduction,
@@ -265,7 +265,7 @@ class ARSObjective:
     def __exit__(self, *exc):
         for layer in self.layers:
             layer._mask = None
-        self._pending = None
+        self._clear_pending()
         self.active = False
         self.evidence["objective_calls"] = self.calls
         return False
@@ -313,6 +313,8 @@ class ARSObjective:
         loss = _finite(task + self.spec.budget_weight * budget + self.spec.alignment_weight * alignment, "scalar objective")
         if loss.ndim != 0 or not loss.requires_grad:
             raise NumericalDomainViolation("ARS objective must be a differentiable finite scalar")
+        loss.retain_grad()
+        self._loss = loss
         self.calls += 1
         self._pending = {"update": self.completed_updates + 1,
             "temperature": ars_temperature(self.spec, self.completed_updates),
@@ -331,21 +333,33 @@ class ARSObjective:
         if len(actual) != len(set(actual)) or set(actual) != expected:
             raise NumericalDomainViolation("ARS optimizer has stale, duplicate or unauthorized Parameters")
         gradients = [p.grad for p in model.parameters() if p.requires_grad and p.grad is not None]
-        if not gradients:
+        if self._step_hook is not None or self._loss.grad is None or not gradients:
             raise NumericalDomainViolation("ARS optimizer step must follow backward")
         for gradient in gradients:
             _finite(gradient, "gradients")
+        self._steps = []
+        self._step_hook = optimizer.register_step_post_hook(self._record_step)
+
+    def _record_step(self, optimizer, args, kwargs):
+        if not any(p.grad is not None for group in optimizer.param_groups for p in group["params"]):
+            raise NumericalDomainViolation("ARS optimizer step requires live gradients")
+        self._steps.append(optimizer)
 
     def after_step(self, model, optimizer):
         self._validate_model(model)
-        if not self.active or self._pending is None:
-            raise NumericalDomainViolation("ARS after_step requires exactly one pending update")
+        if not self.active or self._step_hook is None or self._steps != [optimizer]:
+            raise NumericalDomainViolation("ARS after_step requires one matching optimizer step after before_step")
         for parameter in model.parameters():
             _finite(parameter, "updated parameters")
         self.completed_updates += 1
         self.evidence["completed_updates"] = self.completed_updates
         self.evidence["history"].append(self._pending)
-        self._pending = None
+        self._clear_pending()
+
+    def _clear_pending(self):
+        if self._step_hook is not None:
+            self._step_hook.remove()
+        self._pending = self._step_hook = self._loss = self._steps = None
 
     def finalize(self, model, calibration=None, batch_size=16):
         """Select deterministically and compact the exact selected component axes.
