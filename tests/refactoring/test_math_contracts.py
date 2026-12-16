@@ -35,6 +35,19 @@ def test_distillation_reference_and_gradients(dtype,alpha,reduction):
         torch.testing.assert_close(loss.detach(),reference)
 
 
+@pytest.mark.parametrize('alpha', [1e-6, 1 - 1e-6])
+def test_alpha_near_endpoints_uses_actual_interior_value_and_gradient(alpha):
+    teacher = torch.tensor([[1000., -1000.], [1., 2.]], dtype=torch.double)
+    student = torch.tensor([[-1000., 1000.], [2., 1.]], dtype=torch.double, requires_grad=True)
+    loss = alpha_divergence(teacher, student, alpha)
+    log_q, log_p = teacher.log_softmax(-1), student.log_softmax(-1)
+    mass = torch.logsumexp(log_q * (1 - alpha) + log_p * alpha, dim=-1)
+    expected = -torch.expm1(mass) / (alpha * (1 - alpha))
+    torch.testing.assert_close(loss, expected)
+    torch.testing.assert_close(torch.autograd.grad(loss.sum(), student)[0],
+                               torch.autograd.grad(expected.sum(), student)[0])
+
+
 def test_module_losses_and_fdiv_student_direction():
     teacher=torch.randn(3,4,requires_grad=True);student=torch.randn(3,4,requires_grad=True)
     for cls in (KLLossSoft,ReverseKLLossSoft,JSDLossSoft):

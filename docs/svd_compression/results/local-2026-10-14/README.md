@@ -17,7 +17,7 @@
 
 Предыдущая проверочная выборка уже изучалась и здесь используется для разработки. Три блока времени и один обученный seed не устанавливают общее аппаратное или статистическое преимущество. Вызовы внутри сессии не являются независимыми повторами. Время восстановленных графов не измерялось; их экспорт проверяет численное совпадение.
 
-Для пересчёта таблиц бинарные веса не нужны:
+Для пересчёта таблиц извлеките `protocol.json`, `transforms.json`, `recovery.json`, `timing.json` и `ledger.json` из [архивной ревизии №140](https://github.com/v1docq/FedCore/tree/8cfa54d2abdc1e56fc3dbbd457a06588fe4d6e52/docs/svd_compression/results/local-2026-10-14) в указанный ниже каталог. Извлечение через `git archive` сохраняет байты. Бинарные веса для пересчёта не требуются.
 
 ```powershell
 python scripts/analyze_svd_local_package.py --input docs/svd_compression/results/local-2026-10-14 --output local-package-analysis
