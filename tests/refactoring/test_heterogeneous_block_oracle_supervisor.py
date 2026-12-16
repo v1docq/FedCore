@@ -86,6 +86,35 @@ def test_normal_exit_between_sample_and_poll_uses_fresh_descendant_lifetimes():
     assert result["known_owned_tree_gone"] and processes.signals == []
 
 
+@pytest.mark.parametrize("exits_on_next_poll,work_deadline,expected_reason,expected_signals", [
+    (True, 4., "worker_exited", []),
+    (False, 4., "launcher_exited_with_live_descendants", [22]),
+    (True, 1.025, "launcher_exited_with_live_descendants", [22]),
+])
+def test_successful_launcher_exit_confirms_descendants_on_one_more_poll(
+        exits_on_next_poll, work_deadline, expected_reason, expected_signals):
+    processes = FakeProcesses()
+
+    class ExitedLauncher(FakeChild):
+        def poll(self):
+            self.processes.rows[self.pid]["alive"] = False
+            return 0
+
+    child = ExitedLauncher(processes)
+    tree = supervisor.OwnedCpuTree(child, processes)
+    now = [1.]
+
+    def sleep(seconds):
+        now[0] += seconds
+        if exits_on_next_poll:
+            processes.rows[22]["alive"] = False
+
+    result = supervisor.monitor_owned_child(child, tree, work_deadline=work_deadline, hard_deadline=5.,
+        clock=lambda: now[0], sleep=sleep)
+    assert result["reason"] == expected_reason
+    assert result["known_owned_tree_gone"] and processes.signals == expected_signals
+
+
 @pytest.mark.parametrize("already_captured,child_survives,new_birth", [
     (True, True, None), (False, False, None), (False, True, None), (True, False, 99.),
 ])
