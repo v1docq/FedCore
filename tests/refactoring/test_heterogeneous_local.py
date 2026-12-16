@@ -1,3 +1,4 @@
+import json
 import time
 
 import pytest
@@ -68,3 +69,128 @@ def test_recovery_charges_failed_forward_without_marking_an_update_complete():
                       config=config, deadline=time.perf_counter() + 10,
                       progress=lambda event, updates: events.append((event, updates)))
     assert events == [("sgd_attempted", 1)]
+
+
+def test_h1_continues_only_before_worker_start_and_keeps_original_deadline(tmp_path):
+    from scripts import run_heterogeneous_local as runner
+
+    stage = "pareto_search_h1"
+    start = time.perf_counter()
+    original = dict(stage=stage, started_at=start, hard_deadline=start + runner.WINDOWS[stage],
+                    uuid="gpu", checkpoint="m0", pilot="pilot", data_root="data", exact_table="table",
+                    inputs={"pilot": "pilot-sha", "exact_table": "table-sha"})
+    (tmp_path / "plan.json").write_text(json.dumps(original), encoding="utf-8")
+    (tmp_path / "failure.json").write_text(json.dumps({
+        "reason": "Local window did not get three consecutive quiet resource samples"}), encoding="utf-8")
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "preflight.jsonl").write_text('{"quiet_count":0}\n' * 30, encoding="utf-8")
+
+    next_plan = dict(original, started_at=start + 40, hard_deadline=original["hard_deadline"] + 40,
+                     inputs=original["inputs"].copy())
+    assert runner._continue_admission(next_plan, tmp_path) == original["hard_deadline"]
+    assert next_plan["started_at"] == start
+    assert "admission_samples" in next_plan["inputs"]
+
+    (work / "worker.log").touch()
+    with pytest.raises(ValueError, match="zero worker activity"):
+        runner._continue_admission(dict(original, started_at=start + 40), tmp_path)
+
+
+def _write_interrupted_h1_run(path, plan, paid):
+    arm = path / "work" / "101-homogeneous"
+    arm.mkdir(parents=True)
+    (path / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+    failure = ("RuntimeError('Resource observation gap exceeded two seconds')"
+               if plan.get("allow_background_gpu_contexts") else
+               "RuntimeError('Insufficient GPU memory or unexpected GPU process')")
+    (arm.parent / "supervisor.json").write_text(json.dumps(dict(status="failed", owned_gone=True,
+        failure=failure)), encoding="utf-8")
+    journal = arm / "search.jsonl"
+    journal.write_text("".join(json.dumps(dict(event="evaluation_started", attempt_id=attempt)) + "\n"
+                               for attempt in range(1, paid + 1)), encoding="utf-8")
+    return journal
+
+
+def test_h1_retries_debit_both_interrupted_launches_from_equal_budgets(tmp_path):
+    from scripts import run_heterogeneous_local as runner
+
+    stage = "pareto_search_h1"
+    start = time.perf_counter()
+    original = dict(stage=stage, started_at=start, hard_deadline=start + runner.WINDOWS[stage],
+                    uuid="gpu", checkpoint="m0", pilot="pilot", data_root="data", exact_table="table",
+                    gpu_utilization_limit_pct=None, inputs={"pilot": "pilot-sha", "exact_table": "table-sha"})
+    first = tmp_path / "first"
+    journal = _write_interrupted_h1_run(first, original, 2)
+
+    next_plan = dict(original, started_at=start + 100, inputs=original["inputs"].copy())
+    assert runner._prepare_h1_retry(next_plan, first) == original["hard_deadline"]
+    assert next_plan["started_at"] == start
+    assert next_plan["prior_paid_attempts"] == 2 and next_plan["paid_attempts_per_arm"] == 23
+    assert next_plan["inputs"]["retry_journal"] == runner.sha(journal)
+
+    second = tmp_path / "second"
+    second_journal = _write_interrupted_h1_run(second, next_plan, 7)
+    proposed = dict(original, started_at=start + 200, allow_background_gpu_contexts=True)
+    final = dict(proposed, inputs=original["inputs"].copy())
+    assert runner._prepare_h1_retry(final, second) == original["hard_deadline"]
+    assert final["started_at"] == start
+    assert final["prior_paid_attempts"] == 9 and final["paid_attempts_per_arm"] == 21
+    assert final["inputs"]["retry_journal"] == runner.sha(second_journal)
+    assert final["inputs"]["earlier_retry_journal"] == runner.sha(journal)
+
+    third = tmp_path / "third"
+    third_journal = _write_interrupted_h1_run(third, final, 7)
+    with_nvml = dict(proposed, gpu_observer="nvml", inputs=original["inputs"].copy())
+    assert runner._prepare_h1_retry(with_nvml, third) == original["hard_deadline"]
+    assert with_nvml["prior_paid_attempts"] == 16 and with_nvml["paid_attempts_per_arm"] == 20
+    assert with_nvml["inputs"]["retry_journal"] == runner.sha(third_journal)
+    assert with_nvml["inputs"]["earliest_retry_journal"] == runner.sha(journal)
+
+    with pytest.raises(ValueError, match="requires the background context policy"):
+        runner._prepare_h1_retry(original, second)
+    with journal.open("a", encoding="utf-8") as stream:
+        stream.write('{"event":"completed"}\n')
+    with pytest.raises(ValueError, match="preserve their sealed charges"):
+        runner._prepare_h1_retry(proposed, second)
+
+
+@pytest.mark.parametrize(("tolerant", "free_gib", "context", "compute", "blocked"), [
+    (False, 12, {9: 2}, {}, True),
+    (False, 12, {2: 3}, {}, True),
+    (True, 12, {9: 2}, {}, False),
+    (True, 12, {2: 3}, {}, False),
+    (True, 12, {9: 2}, {"pid_9_engtype_Compute": 1}, True),
+    (True, 12, {9: 2}, {"pid_10_engtype_Cuda": 1}, False),
+    (True, 1, {9: 2}, {}, True),
+])
+def test_h1_tolerates_new_contexts_without_skipping_active_compute_or_memory(
+        tolerant, free_gib, context, compute, blocked):
+    from scripts import run_heterogeneous_local as runner
+
+    gpu = {"free_bytes": free_gib * runner.GIB, "pid_births": context, "compute": compute}
+    assert runner._gpu_blocked(gpu, {2: 2}, {10}, allow_background_contexts=tolerant) is blocked
+
+
+def test_h1_nvml_timeout_cannot_block_the_supervisor_on_driver_cleanup(monkeypatch):
+    from threading import Event
+    from types import SimpleNamespace
+
+    from scripts import run_heterogeneous_local as runner
+
+    release = Event()
+    shutdown = []
+    sensor = object.__new__(runner.NvmlSnapshot)
+    sensor.identity = {"uuid": "GPU-test"}
+    sensor.nvml = SimpleNamespace(nvmlShutdown=lambda: shutdown.append(True))
+    monkeypatch.setattr(sensor, "_read", release.wait)
+    try:
+        with pytest.raises(RuntimeError, match="NVML observation timed out"):
+            sensor.sample("gpu-test")
+        sensor.close()
+        assert shutdown == []
+    finally:
+        release.set()
+        sensor.pending.join(timeout=1.)
+    sensor.close()
+    assert shutdown == [True]
