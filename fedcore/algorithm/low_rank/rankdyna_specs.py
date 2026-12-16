@@ -15,8 +15,8 @@ def _integer(value, name, minimum=0):
 
 
 def _fraction(value, name, *, include_one=True):
-    if (type(value) not in (int, float) or not math.isfinite(value)
-            or value < 0 or (value > 1 if include_one else value >= 1)):
+    if (type(value) not in (int, float) or value < 0
+            or (value > 1 if include_one else value >= 1) or not math.isfinite(value)):
         endpoint = "[0,1]" if include_one else "[0,1)"
         raise MethodSpecError(f"{name} must be finite in {endpoint}")
 

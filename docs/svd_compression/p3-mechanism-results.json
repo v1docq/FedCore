@@ -6,6 +6,7 @@
   "python": "3.10.0",
   "torch": "2.2.0+cu121",
   "device": "cpu",
+  "source_revision": "14fed32b9c6ac6026bd86dd00ef6767b124e85bd",
   "source_sha256": {
     "examples/low_rank_ann/p3_profiles.py": "ef65cbce362ad46ce39f0d4661dbe45146c157f3a0364236763e12ce55980a42",
     "fedcore/algorithm/low_rank/coupled_execution.py": "fda9fafd22c54fb9954da3ae91b0628b651c2f548c7eeb362acb27b9877dd895",
