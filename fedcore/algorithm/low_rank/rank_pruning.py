@@ -35,16 +35,22 @@ def _first_reaching(masses, threshold):
 
 
 def _explained_variance_strategy(S, threshold):
+    if threshold == 1:
+        return _first_reaching(S, threshold)
     scale = S.max()
     return _first_reaching((S/scale).square() if scale > 0 else S,threshold)
 
 
 def _abssum_strategy(S, threshold):
+    if threshold == 1:
+        return _first_reaching(S, threshold)
     scale = S.max()
     return _first_reaching(S/scale if scale > 0 else S,threshold)
 
 
 def _energy_strategy(S, threshold):
+    if threshold == 1:
+        return len(S)  # Every softmax mass is strictly positive in exact arithmetic.
     return _first_reaching(torch.softmax(S.to(torch.float64),dim=0),threshold)
 
 

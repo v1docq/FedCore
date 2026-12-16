@@ -1,4 +1,5 @@
 """Small CPU process-ownership tests; no model/data replay."""
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -123,6 +124,31 @@ def test_original_budget_subtracts_previous_cost_and_keeps_four_second_reserve(p
 def test_invalid_previous_cost_cannot_expand_or_reset_budget(previous):
     with pytest.raises(ValueError):
         supervisor.remaining_budget(previous)
+
+
+def test_supervisor_passes_the_frozen_absolute_inputs_to_its_worker(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    model, evidence = tmp_path / "model.onnx", tmp_path / "evidence"
+    model.touch()
+    evidence.mkdir()
+    head = "a" * 40
+    output = tmp_path / "report"
+    launches = []
+    monkeypatch.setattr(supervisor.subprocess, "check_output",
+        lambda command, **_: head if command[1] == "rev-parse" else "")
+    monkeypatch.setattr(supervisor.subprocess, "Popen",
+        lambda command, **kwargs: launches.append((command, kwargs["cwd"])))
+    monkeypatch.setattr(supervisor, "OwnedCpuTree", lambda *_: None)
+    monkeypatch.setattr(supervisor, "monitor_owned_child", lambda *_args, **_kwargs: {
+        "returncode": 0, "reason": "worker_exited", "known_owned_tree_gone": True,
+    })
+    assert supervisor.supervise(SimpleNamespace(model=model.name, evidence=evidence.name,
+        output=output.name, source_revision=head)) == 0
+    command, cwd = launches[0]
+    plan = json.loads((output / "plan.json").read_text())
+    assert cwd == supervisor.REPO
+    assert command[command.index("--model") + 1] == plan["model"] == str(model)
+    assert command[command.index("--evidence") + 1] == plan["evidence"] == str(evidence)
 
 
 def test_native_short_cpu_redirector_child_is_measured_and_reaped():

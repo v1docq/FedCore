@@ -1,4 +1,6 @@
+from dataclasses import replace
 from itertools import product
+import pytest
 import torch
 from torch import nn
 from fedcore.algorithm.quantization.catalogue import *
@@ -56,3 +58,26 @@ def test_alias_scope_counted_once_and_true_child_input_observed():
     assert isinstance(result,AssessedArtifact),result
     assert result.artifact.model[0] is result.artifact.model[1]
     assert result.artifact.storage_bytes == catalogue.entries[0].physical_bytes
+
+
+@pytest.mark.parametrize("method", [Method.DENSE, Method.PTQ])
+def test_catalogue_rejects_an_allocation_from_different_weights(method):
+    first, second = (nn.Linear(3, 2, bias=False) for _ in range(2))
+    with torch.no_grad():
+        first.weight.zero_()
+        second.weight.copy_(torch.tensor([[0., .18, 1.], [-1., .49, .85]]))
+    alternatives = {"": (TransformSpec(method, weight=QuantizedTensorSpec(2)),)}
+    origin = prepare_quantization_catalogue(first, alternatives)
+    destination = prepare_quantization_catalogue(second, alternatives)
+    allocation = allocate_quantization_catalogue(origin, 4096)
+    local = allocate_quantization_catalogue(destination, 4096)
+    assert allocation.total_cost == local.total_cost
+    result = assess_quantization_selection(second, destination, allocation,
+        evaluate=lambda _: pytest.fail("A foreign allocation reached evaluation"), evaluation_context="heldout")
+    assert isinstance(result, StructuralInvalid)
+    altered = assess_quantization_selection(second, destination, replace(local, objective_score=local.objective_score + 1),
+        evaluate=lambda _: pytest.fail("An altered score reached evaluation"), evaluation_context="heldout")
+    assert isinstance(altered, StructuralInvalid)
+    valid = assess_quantization_selection(second, destination, local,
+        evaluate=lambda _: 0., evaluation_context="heldout")
+    assert isinstance(valid, AssessedArtifact)

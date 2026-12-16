@@ -171,7 +171,7 @@ def test_tdecomp_adapter_uses_real_decomposer():
     assert result["relative_error"] == pytest.approx(1 / 21**.5)
 
 
-def test_closing_runner_cancels_its_queued_jobs_but_not_other_owners(tmp_path):
+def test_closing_runner_cancels_its_queued_jobs_but_not_other_owners(tmp_path, monkeypatch):
     source = tmp_path / "input"
     source.mkdir()
     model = nn.Linear(8, 8)
@@ -183,7 +183,10 @@ def test_closing_runner_cancels_its_queued_jobs_but_not_other_owners(tmp_path):
     store = JobStore(tmp_path / "jobs")
     unrelated = store.create(request)
     runner = JobRunner(store, workers=1)
+    # This case covers queued jobs. Letting a worker start races with close().
+    monkeypatch.setattr(runner.pool, "submit", lambda *_args: None)
     owned = [runner.submit(request, source) for _ in range(3)]
+    assert all(store.get(job)["state"] == "queued" for job in owned)
     runner.close()
     assert all(store.get(job)["state"] == "cancelled" for job in owned)
     assert store.get(unrelated)["state"] == "queued"
