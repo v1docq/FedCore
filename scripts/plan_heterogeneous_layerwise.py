@@ -25,10 +25,12 @@ def main(argv=None):
 
     config = diagnostic.DiagnosticConfig(args.source_revision, str(Path(args.artifact_directory).resolve()),
         rows=8, batch_size=8, profile='layerwise_v1')
-    before = diagnostic.artifact_snapshot(config)
-    pairs_raw = Path(args.prior_pairs).read_bytes()
-    if len(pairs_raw) > 8 * 1024**2 or hashlib.sha256(pairs_raw).hexdigest() != diagnostic.PRIOR_PAIRS_SHA256:
+    max_prior_bytes = 8 * 1024**2
+    with Path(args.prior_pairs).open('rb') as stream:
+        pairs_raw = stream.read(max_prior_bytes + 1)
+    if len(pairs_raw) > max_prior_bytes or hashlib.sha256(pairs_raw).hexdigest() != diagnostic.PRIOR_PAIRS_SHA256:
         raise ValueError('Exact bounded prior diagnostic logit file required')
+    before = diagnostic.artifact_snapshot(config)
     pairs = [json.loads(line) for line in pairs_raw.splitlines()]
     if ([i for batch in pairs for i in batch['calibration_positions']] != list(range(2000))
             or any(batch['backend_rtol'] != .02 or batch['backend_atol'] != .02 for batch in pairs)):
