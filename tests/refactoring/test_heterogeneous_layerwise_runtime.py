@@ -109,6 +109,41 @@ def test_prior_pair_loader_checks_full_order_ids_and_hash(tmp_path):
         runtime.load_prior_pairs(path, tuple(range(2000)), expected_sha256=qonly._sha(path))
 
 
+def test_layerwise_planner_bounds_the_previous_logit_read(tmp_path, monkeypatch):
+    onnx = pytest.importorskip("onnx")
+    from scripts import plan_heterogeneous_layerwise as planner
+
+    limit = 8 * 1024**2
+    path = tmp_path / "prior.jsonl"
+    with path.open("wb") as stream:
+        stream.truncate(2 * limit)
+    output = tmp_path / "plan.json"
+    original_open = Path.open
+
+    class BoundedRead:
+        def __enter__(self):
+            self.stream = original_open(path, "rb")
+            return self
+
+        def __exit__(self, *_):
+            self.stream.close()
+
+        def read(self, size=-1):
+            assert 0 < size <= limit + 1
+            return self.stream.read(size)
+
+    def checked_open(current, *args, **kwargs):
+        return BoundedRead() if current == path else original_open(current, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", checked_open)
+    monkeypatch.setattr(qonly, "artifact_snapshot", lambda _: {})
+    monkeypatch.setattr(onnx, "load", lambda *_args, **_kwargs: pytest.fail("Rejected inputs reached ONNX loading"))
+    with pytest.raises(ValueError, match="Exact bounded prior diagnostic logit file required"):
+        planner.main(["--artifact-directory", str(tmp_path), "--prior-pairs", str(path),
+                      "--source-revision", "a" * 40, "--output", str(output)])
+    assert not output.exists()
+
+
 def fake_binding(monkeypatch, *, bad_address=False, bad_format=False, bad_shape=False, bad_location=False):
     from fedcore.experiments import heterogeneous_device
     events, registry = [], {}
