@@ -25,7 +25,8 @@ from .approximation import prepare_weighted_metric, solve_weighted_prepared, _fi
 from .artifacts import ArtifactStoreError, StatisticsKey, StatisticRef, StatisticsSnapshot
 from .candidate_storage import CandidateStorageError, capture_inventory, inventory_fingerprint
 from .compression_graph import ArtifactKind, Recipe, RuntimeOptions, Stage
-from .execution import (_fingerprint, _patch_rows, _storage_records, WeightedTransformResult)
+from .execution import (_fingerprint, _model_tensor_bytes, _patch_rows, _storage_records,
+                        WeightedTransformResult)
 from .method_execution import (_collect_rows, _explicit_encoder_graph, _install,
                                _matrix, _finish, _numerics)
 from .plans import SnapshotRef
@@ -33,7 +34,7 @@ from .statistics import (StatisticsPassport, empty_second_moment, update_second_
                          finish_second_moment)
 from .statistical_profiles import (channel_abs_statistics, _solve_input_scales,
                                    StatisticalApproximation, ASVD_SOURCE)
-from .topology import inspect_topology, module_paths, replace_modules_atomically
+from .topology import module_paths, replace_modules_atomically
 from .allocation import exact_unique_cost
 
 
@@ -102,15 +103,28 @@ def _weighted_observe(model, layer, descriptor, calibration, passports, memory):
         value = args[0].detach()
         if value.device.type != "cpu" or value.dtype not in (torch.float32, torch.float64):
             _fail("UnsupportedObservation", descriptor.path, "Observed activations must be CPU float32/float64")
+        activation_bytes = value.numel() * value.element_size()
         if isinstance(layer, nn.Linear):
-            patch_reserve = value.numel() * value.element_size()
+            patch_rows = value.numel() // width
+            patch_reserve = 0
+            if value.shape[-1] == width:
+                try:
+                    value.view(-1, width)
+                except RuntimeError:
+                    patch_reserve = activation_bytes
         else:
             locations = math.prod((value.shape[i + 2] + 2 * layer.padding[i] - layer.dilation[i] *
                 (layer.kernel_size[i] - 1) - 1) // layer.stride[i] + 1 for i in range(value.ndim - 2))
-            patch_reserve = 2 * max(0, locations) * width * descriptor.groups * value.element_size()
-        memory.check(2 * value.numel() * value.element_size() + patch_reserve +
-               4 * descriptor.groups * width * width * 8)
-        rows_per_chunk = max(1, min(1024, options.max_workspace_bytes // max(1, 4 * width * descriptor.groups * 8)))
+            patch_rows = max(0, locations)
+            patch_reserve = 2 * patch_rows * width * descriptor.groups * value.element_size()
+        # A patch copy can remain live while a chunk is converted and
+        # multiplied, alongside the old and new Gram matrices.
+        fixed_bytes = patch_reserve + 4 * descriptor.groups * width * width * 8
+        row_bytes = 4 * (width + 1) * 8
+        memory.check(fixed_bytes + row_bytes, workspace=True)
+        rows_per_chunk = min(1024, max(1, patch_rows),
+                             (options.max_workspace_bytes - fixed_bytes) // row_bytes)
+        memory.check(2 * activation_bytes + fixed_bytes + rows_per_chunk * row_bytes)
         for grouped in _patch_rows(layer, value, options.max_workspace_bytes):
             for group, rows in enumerate(grouped):
                 for chunk in rows.split(rows_per_chunk):
@@ -207,7 +221,10 @@ def execute_stages(model, calibration, graph, store):
     try:
         # This also refuses a closed/busy store before model/calibration copies.
         with store._transaction() as transaction:
-            model_bytes = inspect_topology(model).unique_storage_bytes + sum(b.numel() * b.element_size() for b in model.buffers())
+            # Parameter deepcopy clones each distinct tensor view. Buffer
+            # deepcopy copies the whole backing storage used by its views.
+            model_bytes = (sum(p.numel() * p.element_size() for p in model.parameters())
+                           + _tensor_bytes(tuple(model.buffers())))
             copy_bytes = model_bytes + calibration.numel() * calibration.element_size()
             stage_bounds = {}
             for step in graph.transform.steps:
@@ -354,8 +371,8 @@ def execute_stages(model, calibration, graph, store):
                     "data_id": graph.calibration.fingerprint, "parameters_before": exact_unique_cost(before),
                     "parameters_after": exact_unique_cost(after), "calibration_forward_calls": total_forwards,
                     "method_version": 1, "objective": "input_second_moment", "policy": asdict(graph.transform.request.metric_policy),
-                    "graph_version": graph.source.graph_version, "tensor_bytes_before": exact_unique_cost(before, unit="bytes"),
-                    "tensor_bytes_after": exact_unique_cost(after, unit="bytes"), "optimizer_rebuild_required": True}
+                    "graph_version": graph.source.graph_version, "tensor_bytes_before": _model_tensor_bytes(model),
+                    "tensor_bytes_after": _model_tensor_bytes(work), "optimizer_rebuild_required": True}
                 work._fedcore_transform_plan = plan
                 legacy = WeightedTransformResult(work, plan, report)
             result = FixedGraphResult(work, graph, legacy, {"graph_fingerprint": graph.fingerprint,
