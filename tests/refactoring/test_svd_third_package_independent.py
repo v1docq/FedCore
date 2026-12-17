@@ -658,3 +658,71 @@ def test_success_cannot_override_failed_resource_or_post_exit_proof(tmp_path, mu
     _write_json(run_path, run)
     with pytest.raises(ValueError, match="resource|Resource|post-exit|exit"):
         analysis.analyze(tmp_path, tmp_path / "analysis")
+
+
+@pytest.mark.parametrize("failure", ["started-ledger", "owner", "descendants", "result"])
+def test_monitored_reaps_worker_and_persists_spent_time_on_failure(tmp_path, monkeypatch, failure):
+    import psutil
+
+    class Worker:
+        pid = 7319
+        alive = failure != "result"
+        reaped = False
+
+        def poll(self):
+            return None if self.alive else 0
+
+        def kill(self):
+            self.alive = False
+
+        terminate = kill
+
+        def wait(self, timeout=None):
+            assert not self.alive
+            self.reaped = True
+            return 0
+
+        def children(self, recursive=True):
+            raise psutil.AccessDenied(self.pid)
+
+    worker = Worker()
+
+    def owner(_):
+        if failure == "owner":
+            raise psutil.AccessDenied(worker.pid)
+        return worker
+
+    write = packet.write_atomic_json
+
+    def write_with_failure(path, value):
+        if (failure == "started-ledger" and path.name == "ledger.json"
+                and value["attempts"][-1]["status"] == "worker_started"):
+            raise OSError("injected startup journal failure")
+        if failure == "result" and path.name == "result.json":
+            raise OSError("injected result write failure")
+        return write(path, value)
+
+    monkeypatch.setattr(packet.subprocess, "Popen", lambda *args, **kwargs: worker)
+    monkeypatch.setattr(psutil, "Process", owner)
+    monkeypatch.setattr(packet, "write_atomic_json", write_with_failure)
+    monkeypatch.setattr(packet, "wait_for_quiet", lambda *args: {
+        "status": "admitted", "elapsed_seconds": 0., "extra_wait_seconds": 0., "samples": []})
+    clock_values = iter((10., 13.))
+    with monkeypatch.context() as patch:
+        patch.setattr(packet.time, "perf_counter", lambda: next(clock_values))
+        patch.setattr(packet.time, "sleep", lambda _: None)
+        ledger = {"attempts": [], "charged_seconds": 7., "extra_noise_wait_seconds": 0.,
+                  "admission_wait_seconds": 0., "mandatory_drain_seconds": 0., "compute_by_stage_seconds": {}}
+        job = {"directory": str(tmp_path / "attempt"), "session_id": "test",
+               "stage": "main", "device": "cpu", "protocol_sha256": "frozen"}
+        if failure == "result":
+            with pytest.raises(OSError, match="result write failure"):
+                packet.monitored(tmp_path, job, ledger)
+        else:
+            result = packet.monitored(tmp_path, job, ledger)
+            assert result["status"] == "technical_failure"
+    assert worker.reaped
+    persisted = json.loads((tmp_path / "ledger.json").read_text(encoding="utf-8"))
+    assert persisted["charged_seconds"] == 10.
+    assert persisted["compute_by_stage_seconds"]["main"] == 3.
+    assert persisted["attempts"][0]["status"] == ("worker_exited" if failure == "result" else "technical_failure")
