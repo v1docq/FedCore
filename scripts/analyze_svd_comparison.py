@@ -103,11 +103,23 @@ def validate_timing(plan, record, timing):
 
 def analyze(input_dir, output_dir):
     input_dir, output_dir = Path(input_dir), Path(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
     plan = _read(input_dir / "protocol.json")
+    run_paths = sorted(input_dir.glob("*-seed-*/run.json"))
+    published_layout = not run_paths
+    if published_layout:
+        run_paths = sorted((input_dir / "runs").glob("*-seed-*.json"))
+    if not run_paths:
+        raise ValueError("No comparison runs in the working or published layout")
+    output_dir.mkdir(parents=True, exist_ok=True)
     rows, layers, resources, source_files = [], [], [], {}
+    published_resources = input_dir / "resource-observations.json"
+    if published_layout and published_resources.is_file():
+        resources = _read(published_resources)
+        if not isinstance(resources, list):
+            raise ValueError("Published resource observations must contain a list")
+        source_files[published_resources.name] = _sha(published_resources)
     seen_runs = set()
-    for path in sorted(input_dir.glob("*-seed-*/run.json")):
+    for path in run_paths:
         run = _read(path)
         key = (run["architecture"], run["seed"])
         if key in seen_runs:
@@ -116,7 +128,7 @@ def analyze(input_dir, output_dir):
         source_files[path.relative_to(input_dir).as_posix()] = _sha(path)
         directory = path.parent
         resource_file = directory / "resources.json"
-        if resource_file.exists():
+        if not published_layout and resource_file.exists():
             resources.append({"architecture": run["architecture"], "seed": run["seed"],
                               "resource_observations": _read(resource_file)})
         baseline = run["baseline"]
@@ -178,11 +190,12 @@ def analyze(input_dir, output_dir):
                         raise ValueError("Measured complete storage differs from declared budget")
                     for role, operators in record["isolated_layer_errors"].items():
                         for operator, error in operators.items():
-                            layers.append({"row_id": key, "architecture": run["architecture"], "seed": run["seed"],
+                            layers.append({"row_id": row["row_id"], "architecture": run["architecture"], "seed": run["seed"],
                                            "cohort": record["cohort"], "level": record["level"], "method": record["method"],
                                            "operator": operator, "role": role, **error})
                 if record["status"] == "succeeded" and record.get("timing_job"):
-                    timing_file = directory / record["case_id"] / "timing.json"
+                    timing_file = (input_dir / "timing" / path.stem / f"{case_id}.json" if published_layout
+                                   else directory / case_id / "timing.json")
                     if timing_file.exists():
                         timing = _read(timing_file)
                         samples = validate_timing(plan["timing"], record, timing)
