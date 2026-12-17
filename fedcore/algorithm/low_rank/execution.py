@@ -222,7 +222,11 @@ def plan_weighted(model, *, rank=None, rank_ratio=None, parameter_fraction=None,
     descriptors = tuple(_descriptor(path, paths[path]) for path in selected)
     request = TransformRequest(Goal.REPLACE_OPERATOR, 'input_second_moment', 'svd', structure,
                                representation, 'channel', policy)
-    plan = plan_transform(request, descriptors, ResourceLimits(max_peak_bytes))
+    try:
+        plan = plan_transform(request, descriptors, ResourceLimits(max_peak_bytes))
+    except OverflowError as error:
+        raise WeightedProfileError(
+            'InvalidTransform: Numeric metadata exceeds the supported finite domain') from error
     if isinstance(plan, ValidationFailure):
         raise WeightedProfileError('; '.join(f'{v.code}: {v.path}: {v.message}' for v in plan.violations))
     return plan
