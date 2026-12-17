@@ -194,7 +194,7 @@ def _check_data(model, calibration, batch_size, workspace, peak):
     return topology
 
 
-def _collect_rows(model, layer, calibration, *, batch_size, workspace, peak, reserve):
+def _collect_rows(model, layer, calibration, *, batch_size, workspace, peak, reserve, clone_inputs=True):
     chunks, used = [], 0
     def capture(_layer, args):
         nonlocal used
@@ -217,7 +217,7 @@ def _collect_rows(model, layer, calibration, *, batch_size, workspace, peak, res
     try:
         with torch.no_grad():
             for batch in calibration.split(batch_size):
-                model(batch.clone())
+                model(batch.clone() if clone_inputs else batch)
     finally:
         handle.remove()
     if not chunks:
