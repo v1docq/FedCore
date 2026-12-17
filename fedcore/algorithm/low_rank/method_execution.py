@@ -71,12 +71,17 @@ def _matrix(layer):
     return (layer.factor_matrix() if isinstance(layer, IDecomposed) else layer.weight).detach()
 
 
-def _explicit_encoder_graph(model):
+def _explicit_encoder_graph(model, *, only_missing_weights=False):
     # PyTorch 2.2's fused Encoder reads dense .weight directly and bypasses
     # module hooks. Disable only that dispatch on the owned copy; the actual
     # activation callable, dropout and mathematical graph remain unchanged.
     for layer in model.modules():
         if type(layer) is nn.TransformerEncoderLayer:
+            # Observation needs hooks even on dense layers. A deployed model
+            # can keep fused dispatch wherever both dense weights exist.
+            if only_missing_weights and all(getattr(projection, "weight", None) is not None
+                                            for projection in (layer.linear1, layer.linear2)):
+                continue
             layer.activation_relu_or_gelu = 0
     return model
 
