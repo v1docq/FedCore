@@ -196,19 +196,25 @@ def stop_owned(owner, worker):
     """Reap the exact worker and its descendants, including parent-exit races."""
     import psutil
     try:
-        children = owner.children(recursive=True)
-    except psutil.NoSuchProcess:
+        children = owner.children(recursive=True) if owner is not None else []
+    except (psutil.Error, OSError):
         children = []
-    for process in [*reversed(children), owner]:
+    processes = list(reversed(children))
+    if owner is not None:
+        processes.append(owner)
+    for process in processes:
         try:
             process.terminate()
-        except psutil.NoSuchProcess:
+        except (psutil.Error, OSError):
             pass
-    _, alive = psutil.wait_procs(children, timeout=2)
+    try:
+        _, alive = psutil.wait_procs(children, timeout=2)
+    except (psutil.Error, OSError):
+        alive = children
     for process in alive:
         try:
             process.kill()
-        except psutil.NoSuchProcess:
+        except (psutil.Error, OSError):
             pass
     if worker.poll() is None:
         worker.kill()
@@ -244,10 +250,11 @@ def monitored(output, job, ledger):
             samples, violation, start = [], None, time.perf_counter()
             with (directory / "stdout.log").open("wb") as stdout, (directory / "stderr.log").open("wb") as stderr:
                 worker = subprocess.Popen(command, stdout=stdout, stderr=stderr, env=env)
-                attempt.update(status="worker_started", worker_pid=worker.pid, command=command)
-                write_atomic_json(output / "ledger.json", ledger)
-                owner = psutil.Process(worker.pid)
+                owner = None
                 try:
+                    attempt.update(status="worker_started", worker_pid=worker.pid, command=command)
+                    write_atomic_json(output / "ledger.json", ledger)
+                    owner = psutil.Process(worker.pid)
                     while worker.poll() is None:
                         tree = [owner, *owner.children(recursive=True)]
                         rss = 0
@@ -285,6 +292,8 @@ def monitored(output, job, ledger):
             elapsed = time.perf_counter() - start
             ledger["charged_seconds"] += elapsed
             ledger["compute_by_stage_seconds"][job["stage"]] = ledger["compute_by_stage_seconds"].get(job["stage"], 0.) + elapsed
+            attempt.update(status="worker_exited", elapsed_seconds=elapsed, returncode=code, violation=violation)
+            write_atomic_json(output / "ledger.json", ledger)
             time.sleep(2.2)
             ledger["mandatory_drain_seconds"] += 2.2
             post_remaining = QUIET_SECONDS - ledger["extra_noise_wait_seconds"]
