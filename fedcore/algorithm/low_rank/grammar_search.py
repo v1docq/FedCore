@@ -36,12 +36,18 @@ class GrammarSearchConfig:
     mutation_only: bool = False
 
     def __post_init__(self):
-        for key in ("seed", "population_size", "generations", "max_evaluations"):
-            if type(getattr(self, key)) is not int or getattr(self, key) < (0 if key == "seed" else 1):
+        if type(self.seed) is not int or not 0 <= self.seed < 2**32:
+            raise ValueError("NumPy requires a seed in [0, 2**32)")
+        for key in ("population_size", "generations", "max_evaluations"):
+            if type(getattr(self, key)) is not int or getattr(self, key) < 1:
                 raise ValueError(f"Invalid {key}")
         if (not _finite(self.max_seconds)
                 or self.max_seconds <= 0 or type(self.mutation_only) is not bool):
             raise ValueError("Finite positive wall-time and explicit mutation_only are required")
+        try:
+            timedelta(seconds=self.max_seconds)
+        except OverflowError as error:
+            raise ValueError("max_seconds exceeds the supported timedelta range") from error
 
 
 @dataclass(frozen=True)
@@ -207,7 +213,10 @@ def run_grammar_search(space, config, evaluate, *, fitness_context, initial_geno
         stop_reason = "evaluation_budget" if attempts >= config.max_evaluations else "time_budget"
     finite = [(identity, observation) for identity, observation in observations.items()
               if type(observation) is GrammarFitness]
-    if observations and not finite:
+    if not observations and status == "succeeded":
+        status = "no_valid_fitness"
+        reason = "Search stopped before the first evaluation"
+    elif observations and not finite:
         status = "no_valid_fitness"
         reason = "All charged proposals failed before obtaining finite heldout fitness"
     # This is a reporting archive of observed finite fitness, including when a

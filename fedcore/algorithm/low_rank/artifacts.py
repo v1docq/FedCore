@@ -8,7 +8,7 @@ transaction entries. Public reads clone again. No metric/model is cached.
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 import hashlib
 import json
 import os
@@ -74,9 +74,11 @@ class StatisticRef:
 
 @dataclass(frozen=True)
 class StatisticsSnapshot:
+    """Unbound observations acquire their full provenance on first storage."""
     tensors: tuple[torch.Tensor, ...]
     passports: tuple[StatisticsPassport, ...]
     kind: ArtifactKind
+    key_digest: str | None = None
 
 
 def _bytes(snapshot):
@@ -105,8 +107,8 @@ def _copy(snapshot, max_peak_bytes):
             raise ArtifactStoreError("InvalidSnapshot", "snapshot", "Statistics must contain finite values")
         if snapshot.kind in (ArtifactKind.INPUT_ABS_MEAN, ArtifactKind.INPUT_ABS_MAX) and any(bool((t < 0).any()) for t in snapshot.tensors):
             raise ArtifactStoreError("InvalidSnapshot", "snapshot", "Absolute statistics must be nonnegative")
-        return StatisticsSnapshot(tuple(t.detach().clone(memory_format=torch.contiguous_format) for t in snapshot.tensors),
-                                  snapshot.passports, snapshot.kind)
+        return replace(snapshot, tensors=tuple(
+            t.detach().clone(memory_format=torch.contiguous_format) for t in snapshot.tensors))
     except (MemoryError, RuntimeError) as error:
         message = str(error).lower()
         allocation = isinstance(error, (MemoryError, torch.cuda.OutOfMemoryError)) or (
@@ -118,8 +120,11 @@ def _copy(snapshot, max_peak_bytes):
 
 
 def _validate_snapshot(key, snapshot):
-    key.digest
+    digest = key.digest
     size = _bytes(snapshot)
+    if snapshot.key_digest is not None and (
+            type(snapshot.key_digest) is not str or snapshot.key_digest != digest):
+        raise ArtifactStoreError("StaleArtifact", "snapshot.key_digest", "An exported snapshot must keep its original key")
     if snapshot.kind is not key.statistic:
         raise ArtifactStoreError("InvalidSnapshot", "snapshot.kind", "Statistic meaning must match its provenance")
     if snapshot.kind is not ArtifactKind.INPUT_SECOND_MOMENT and len(snapshot.tensors) != 1:
@@ -255,6 +260,6 @@ class _Transaction:
         size = _validate_snapshot(key, snapshot)
         if key not in self.reservations or self.reservations[key] != size or snapshot.kind is not key.statistic:
             raise ArtifactStoreError("InvalidSnapshot", "snapshot", "Snapshot must match an exact prior reservation and semantic type")
-        owned = _copy(snapshot, max_peak_bytes)
-        self.pending[key] = owned
-        return StatisticRef(key.digest, key)
+        digest = key.digest
+        self.pending[key] = replace(_copy(snapshot, max_peak_bytes), key_digest=digest)
+        return StatisticRef(digest, key)
