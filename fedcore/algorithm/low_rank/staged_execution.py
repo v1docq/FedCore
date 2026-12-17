@@ -23,6 +23,7 @@ from torch import nn
 
 from .approximation import prepare_weighted_metric, solve_weighted_prepared, _finite
 from .artifacts import ArtifactStoreError, StatisticsKey, StatisticRef, StatisticsSnapshot
+from .candidate_storage import CandidateStorageError, capture_inventory, inventory_fingerprint
 from .compression_graph import ArtifactKind, Recipe, RuntimeOptions, Stage
 from .execution import (_fingerprint, _patch_rows, _storage_records, WeightedTransformResult)
 from .method_execution import (_collect_rows, _explicit_encoder_graph, _install,
@@ -74,7 +75,6 @@ def _observation_identity(model, calibration, graph_version):
 
 
 def _pure_observe(model, calibration, graph_version, operation):
-    from .candidate_storage import capture_inventory, inventory_fingerprint
     before = _observation_identity(model, calibration, graph_version)
     before_storage = inventory_fingerprint(capture_inventory(model))
     try:
@@ -366,7 +366,7 @@ def execute_stages(model, calibration, graph, store):
                 "resources": {"required_floor_bytes": memory.peak_floor, "limit_bytes": options.max_peak_bytes,
                     "scope": "named stage buffers and owned store; arbitrary forward/allocator RSS is not a hard bound"}}, tuple(statistic_refs))
         return result
-    except ArtifactStoreError as error:
+    except (ArtifactStoreError, CandidateStorageError) as error:
         raise CompressionGraphError(error.violations) from error
     except (MemoryError, RuntimeError) as error:
         if _allocation_failure(error):
