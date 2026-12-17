@@ -23,6 +23,7 @@ from torch import nn
 
 from .approximation import prepare_weighted_metric, solve_weighted_prepared, _finite
 from .artifacts import ArtifactStoreError, StatisticsKey, StatisticRef, StatisticsSnapshot
+from .candidate_storage import CandidateStorageError, capture_inventory, inventory_fingerprint
 from .compression_graph import ArtifactKind, Recipe, RuntimeOptions, Stage
 from .execution import (_fingerprint, _model_tensor_bytes, _patch_rows, _storage_records,
                         WeightedTransformResult)
@@ -76,14 +77,16 @@ def _observation_identity(model, calibration, graph_version):
 
 def _pure_observe(model, calibration, graph_version, operation):
     before = _observation_identity(model, calibration, graph_version)
+    before_storage = inventory_fingerprint(capture_inventory(model))
     try:
         result = operation()
     finally:
         try:
             after = _observation_identity(model, calibration, graph_version)
+            after_storage = inventory_fingerprint(capture_inventory(model))
         except Exception:
             _fail("UnsupportedObservationEffect", "observe", "Forward changed observable model/data state")
-        if before != after:
+        if before != after or before_storage != after_storage:
             _fail("UnsupportedObservationEffect", "observe", "Staged observation must preserve model, calibration, modes and CPU RNG states")
     return result
 
@@ -380,7 +383,7 @@ def execute_stages(model, calibration, graph, store):
                 "resources": {"required_floor_bytes": memory.peak_floor, "limit_bytes": options.max_peak_bytes,
                     "scope": "named stage buffers and owned store; arbitrary forward/allocator RSS is not a hard bound"}}, tuple(statistic_refs))
         return result
-    except ArtifactStoreError as error:
+    except (ArtifactStoreError, CandidateStorageError) as error:
         raise CompressionGraphError(error.violations) from error
     except (MemoryError, RuntimeError) as error:
         if _allocation_failure(error):
