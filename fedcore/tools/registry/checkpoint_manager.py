@@ -92,7 +92,7 @@ def describe_model(model):
     return _describe_model(model, {}, '')
 
 
-def _validate_remapped_state(model, state=None):
+def _validate_remapped_state(model, state=None, *, architecture=None):
     """Private packed parts cannot share any nonempty model-state storage.
 
     Validate both the live constructor after topology restoration and incoming
@@ -117,6 +117,11 @@ def _validate_remapped_state(model, state=None):
     packed_keys = set()
     for path, layer in packed:
         prefix = path + '.' if path else ''
+        description = _checkpoint_module_description(architecture, path)
+        if description.get('type') == 'RemappedLinear':
+            config = description.get('config')
+            if not isinstance(config, Mapping) or config.get('compute_dtype') != layer.compute_dtype:
+                raise CheckpointError(f"RemappedLinear compute dtype conflicts with the checkpoint at {path or '<root>'}")
         try:
             RemappedLinear.validate_state(layer,state,prefix)
         except (ValueError,TypeError,KeyError,RuntimeError) as error:
@@ -839,7 +844,7 @@ class CheckpointManager:
                     raise CheckpointError('Incompatible checkpoint buffer aliases')
             _retie_buffers(candidate,groups)
         _validate_remapped_state(candidate)
-        _validate_remapped_state(candidate,state)
+        _validate_remapped_state(candidate, state, architecture=payload.get('architecture'))
         buffer_ties = _validate_tied_buffers(candidate,state)
         expected = candidate.state_dict()
         if not _same_state_shape(state, expected):
