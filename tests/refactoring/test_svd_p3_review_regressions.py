@@ -4,9 +4,12 @@ References use explicit sample loops, direct dense products or PyTorch lstsq;
 they intentionally do not reuse the solvers being verified.
 """
 from dataclasses import replace
+import io
+import json
 
 import pytest
 import torch
+from torch import nn
 
 from fedcore.algorithm.low_rank.projection_profiles import (
     absorb_ctr_linear_blocks, espace_statistics, pela_regularizer,
@@ -231,3 +234,167 @@ def test_coupled_attention_reserves_quadratic_logits_workspace_before_forward():
     finally:
         handle.remove()
     assert not forward_calls
+
+
+def _physical_tensor_bytes(model):
+    storages = {}
+    for value in (*model.parameters(), *model.buffers()):
+        storage = value.untyped_storage()
+        storages[(str(value.device), storage.data_ptr(), storage.nbytes())] = storage.nbytes()
+    return sum(storages.values())
+
+
+def test_laser_diagnosis_and_separate_export_include_retained_buffers():
+    from fedcore.algorithm.low_rank.projection_execution import (
+        DiagnoseIntervention, diagnose_laser, export_laser_compact)
+    module = nn.Sequential(nn.Linear(4, 4, dtype=torch.float64)).eval()
+    module.register_buffer("retained", torch.arange(100, dtype=torch.float64))
+    with torch.no_grad():
+        module[0].weight.copy_(torch.arange(1., 5., dtype=torch.float64)[:,None].expand(4,4))
+    interventions = tuple(DiagnoseIntervention("0", rank, "frozen-baseline", "validation-only", "mse")
+                          for rank in (1, 0))
+    observed_weights = []
+    def evaluate(candidate):
+        observed_weights.append(candidate[0].weight.detach().clone())
+        return float(candidate[0].weight.square().sum())
+    diagnosis = diagnose_laser(module, interventions, evaluate)
+    assert all(candidate.tensor_bytes == _physical_tensor_bytes(module)
+               for candidate in diagnosis.candidates)
+    # Both candidates start from the baseline; the second is the independent zero-rank intervention.
+    torch.testing.assert_close(observed_weights[0], module[0].weight, rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(observed_weights[1], torch.zeros_like(module[0].weight))
+    compact, evidence = export_laser_compact(module, "0", 1)
+    assert evidence["tensor_bytes_dense"] == _physical_tensor_bytes(module)
+    assert evidence["tensor_bytes_compact"] == _physical_tensor_bytes(compact)
+    inputs = torch.tensor([[1., -2., 3., 4.]], dtype=torch.float64)
+    torch.testing.assert_close(compact(inputs), module(inputs), rtol=1e-12, atol=1e-12)
+
+
+def test_ctr_all_consumers_full_rank_affine_sum_buffer_budget_and_portable_roundtrip(tmp_path):
+    from fedcore.algorithm.low_rank.method_execution import transform_method
+    from fedcore.algorithm.low_rank.projection_execution import ProjectionProfileError
+    from fedcore.algorithm.low_rank.projection_layers import CTRFieldGraph, CTRLinearSum
+    from fedcore.algorithm.low_rank.projection_specs import CTRAFM
+    from fedcore.tools.registry.checkpoint_manager import CheckpointManager
+    tables = {"a": torch.tensor([[3.,1.], [7.,2.], [4.,6.]], dtype=torch.float64),
+              "b": torch.tensor([[2.,8.], [6.,3.], [1.,5.]], dtype=torch.float64)}
+    linear = CTRLinearSum({"a":2, "b":2}, 2, dtype=torch.float64)
+    weights = {"a": torch.tensor([[1.,3.], [-2.,1.]], dtype=torch.float64),
+               "b": torch.tensor([[2.,-1.], [4.,2.]], dtype=torch.float64)}
+    bias = torch.tensor([.25, -.5], dtype=torch.float64)
+    with torch.no_grad():
+        for name in tables:
+            linear.blocks[name].weight.copy_(weights[name])
+        linear.bias.copy_(bias)
+    model = CTRFieldGraph({name: nn.Embedding.from_pretrained(table.clone(), freeze=False)
+                           for name,table in tables.items()}, linear, (("a","b"),)).eval()
+    tokens = torch.tensor([[0,2], [2,0], [1,1]], dtype=torch.long)
+    expected_linear = torch.stack([sum(weights[name]@tables[name][row[index]]
+        for index,name in enumerate(tables))+bias for row in tokens])
+    expected_dots = torch.stack([(tables["a"][row[0]]*tables["b"][row[1]]).sum()
+                                 for row in tokens])[:,None]
+    specification = CTRAFM((("a",2),("b",2)))
+    result = transform_method(model, None, specification)
+    actual = result.model(tokens)
+    torch.testing.assert_close(actual["linear"], expected_linear, rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(actual["interactions"], expected_dots, rtol=1e-12, atol=1e-12)
+    physical = _physical_tensor_bytes(result.model)
+    assert result.evidence["tensor_bytes_after"] == physical
+    assert result.evidence["buffer_bytes_after"] > 0
+    with pytest.raises(ProjectionProfileError, match="BudgetInfeasible"):
+        transform_method(model, None, specification, tensor_byte_budget=physical-1)
+    manager = CheckpointManager(str(tmp_path), auto_cleanup=False)
+    checkpoint = tmp_path/"ctr.ckpt"
+    manager.save_to_file(manager.serialize_to_bytes(result.model), str(checkpoint))
+    restored = manager.load_from_file(str(checkpoint))
+    assert restored._fedcore_method_evidence == json.loads(json.dumps(result.evidence))
+    assert _physical_tensor_bytes(restored) == physical
+    for key, expected in actual.items():
+        torch.testing.assert_close(restored(tokens)[key], expected, rtol=0, atol=0)
+
+
+def test_espace_recovery_trains_full_weight_against_fixed_projector_then_compiles_exactly():
+    from fedcore.algorithm.low_rank.method_execution import transform_method
+    from fedcore.algorithm.low_rank.projection_layers import FixedProjectorLinear
+    from fedcore.experiments.protocol import TensorSplit
+    from fedcore.experiments.runner import train_model
+    source = nn.Linear(3, 2, dtype=torch.float64).eval()
+    with torch.no_grad():
+        source.weight.copy_(torch.tensor([[1.,-2.,3.], [4.,1.,-1.]], dtype=torch.float64))
+        source.bias.copy_(torch.tensor([.5,-.25], dtype=torch.float64))
+    x = torch.tensor([[1.,2.,0.], [0.,3.,1.], [2.,1.,-1.], [-1.,0.,2.]], dtype=torch.float64)
+    y = torch.tensor([[1.,0.], [0.,1.], [2.,-1.], [1.,3.]], dtype=torch.float64)
+    _, eigenvectors = torch.linalg.eigh(x.T@x)
+    p = eigenvectors[:,-2:]
+    projected = x@p@p.T
+    weight, bias = source.weight.detach().clone(), source.bias.detach().clone()
+    residual = projected@weight.T+bias-y
+    weight_gradient = 2*residual.T@projected/y.numel()
+    bias_gradient = 2*residual.sum(0)/y.numel()
+    learning_rate = .01
+    # First Adam step with default betas, zero initial moments and epsilon=1e-8.
+    expected_weight = weight-learning_rate*weight_gradient/(weight_gradient.abs()+1e-8)
+    expected_bias = bias-learning_rate*bias_gradient/(bias_gradient.abs()+1e-8)
+    calls = []
+    def recover(student, stage, updates, objective):
+        assert isinstance(student, FixedProjectorLinear)
+        assert student.weight.shape == source.weight.shape
+        assert stage == "espace_full_weight" and updates == 1
+        assert "projection" in dict(student.named_buffers())
+        assert "projection" not in dict(student.named_parameters())
+        fixed = student.projection.detach().clone()
+        split = TensorSplit(x, y, tuple(f"train-{i}" for i in range(len(x))))
+        result = train_model(student, split, "regression", epochs=1, batch_size=len(x),
+                             learning_rate=learning_rate, batch_objective=objective, max_updates=1)
+        torch.testing.assert_close(student.projection, fixed, rtol=0, atol=0)
+        torch.testing.assert_close(student.weight.grad, weight_gradient, rtol=1e-12, atol=1e-12)
+        torch.testing.assert_close(student.bias.grad, bias_gradient, rtol=1e-12, atol=1e-12)
+        torch.testing.assert_close(student.weight, expected_weight, rtol=1e-12, atol=1e-12)
+        calls.append(True)
+        return result
+    result = transform_method(source, x, ESPACE(updates=1), rank=2, target_paths=("",),
+                              recovery_executor=recover)
+    assert calls == [True]
+    torch.testing.assert_close(result.model(x), projected@expected_weight.T+expected_bias,
+                               rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(source.weight, weight, rtol=0, atol=0)
+    assert all(parameter.grad is None for parameter in source.parameters())
+
+
+@pytest.mark.parametrize("name, corrupt", [
+    ("head_map", torch.tensor([2,2,2,2])),
+    ("head_map", torch.tensor([1,1,0,0])),
+    ("head_map", torch.tensor([0.,0.,1.,1.])),
+    ("group_coordinates", torch.tensor([[0,2], [0,1]])),
+    ("group_coordinates", torch.tensor([[2,3], [0,1]])),
+])
+def test_checkpoint_attention_rejects_state_layout_conflicting_with_descriptor(tmp_path, name, corrupt):
+    from fedcore.tools.registry.checkpoint_manager import CheckpointManager, CheckpointError
+    model = ReferenceAttention(4, 4, 2, 4, qk_dim=2, dtype=torch.float64).eval()
+    original = model.state_dict()[name].clone()
+    manager = CheckpointManager(str(tmp_path), auto_cleanup=False)
+    payload = torch.load(io.BytesIO(manager.serialize_to_bytes(model)), weights_only=True)
+    payload["state_dict"][name] = corrupt
+    with pytest.raises(CheckpointError, match="P3 attention state conflicts"):
+        manager.restore(payload, model=model)
+    torch.testing.assert_close(model.state_dict()[name], original, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("kind", ["espace_projector", "ctr_basis", "ctr_affine_correction"])
+def test_checkpoint_rejects_invalid_fixed_projection_geometry(tmp_path, kind):
+    from fedcore.algorithm.low_rank.projection_layers import FixedProjectorLinear, CenteredPCAEmbedding
+    from fedcore.tools.registry.checkpoint_manager import CheckpointManager, CheckpointError
+    model = (FixedProjectorLinear(3,2,2,dtype=torch.float64) if kind == "espace_projector" else
+             CenteredPCAEmbedding(3,2,1,dtype=torch.float64))
+    manager = CheckpointManager(str(tmp_path), auto_cleanup=False)
+    payload = torch.load(io.BytesIO(manager.serialize_to_bytes(model)), weights_only=True)
+    assert type(manager.restore(payload)) is type(model)
+    if kind == "espace_projector":
+        payload["state_dict"]["projection"] *= 2
+    elif kind == "ctr_basis":
+        payload["state_dict"]["basis"] *= 2
+    else:
+        payload["state_dict"]["mean"] = torch.ones_like(model.mean)
+    message = "affine correction" if kind == "ctr_affine_correction" else "orthonormal"
+    with pytest.raises(CheckpointError, match=message):
+        manager.restore(payload)
