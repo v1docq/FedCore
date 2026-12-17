@@ -92,7 +92,7 @@ def describe_model(model):
     return _describe_model(model, {}, '')
 
 
-def _validate_remapped_state(model, state=None):
+def _validate_remapped_state(model, state=None, *, architecture=None):
     """Private packed parts cannot share any nonempty model-state storage.
 
     Validate both the live constructor after topology restoration and incoming
@@ -117,6 +117,11 @@ def _validate_remapped_state(model, state=None):
     packed_keys = set()
     for path, layer in packed:
         prefix = path + '.' if path else ''
+        description = _checkpoint_module_description(architecture, path)
+        if description.get('type') == 'RemappedLinear':
+            config = description.get('config')
+            if not isinstance(config, Mapping) or config.get('compute_dtype') != layer.compute_dtype:
+                raise CheckpointError(f"RemappedLinear compute dtype conflicts with the checkpoint at {path or '<root>'}")
         try:
             RemappedLinear.validate_state(layer,state,prefix)
         except (ValueError,TypeError,KeyError,RuntimeError) as error:
@@ -181,7 +186,31 @@ def _validate_tied_buffers(model, state):
     return groups
 
 
-def _validate_p3_state(model, state):
+def _checkpoint_module_description(architecture, path):
+    description = architecture
+    for name in path.split('.') if path else ():
+        children = description.get('children') if isinstance(description, Mapping) else None
+        if not isinstance(children, Mapping):
+            return {}
+        description = children.get(name)
+    return description if isinstance(description, Mapping) else {}
+
+
+def _validate_ctr_field_order(layer, architecture, path):
+    if _checkpoint_module_description(architecture, path).get('type') != 'CTRFieldGraph':
+        # Weights-only checkpoints leave the input schema to the supplied model.
+        return
+    fields_path = f'{path}.fields' if path else 'fields'
+    fields = _checkpoint_module_description(architecture, fields_path)
+    if fields.get('type') == 'ModuleAlias' and isinstance(fields.get('target'), str):
+        fields = _checkpoint_module_description(architecture, fields['target'])
+    children = fields.get('children')
+    if (fields.get('type') != 'ModuleDict' or not isinstance(children, Mapping)
+            or tuple(layer.fields) != tuple(children)):
+        raise CheckpointError(f"CTR field order conflicts with the checkpoint architecture at {path or '<root>'}")
+
+
+def _validate_p3_state(model, state, architecture):
     """Validate fixed graph coordinates and projection invariants before assign."""
     from fedcore.algorithm.low_rank.coupled_layers import ReferenceAttention, ReferenceMLP
     from fedcore.algorithm.low_rank.projection_layers import (FixedProjectorLinear,
@@ -196,6 +225,8 @@ def _validate_p3_state(model, state):
         prefix = path+'.' if path else ''
         if type(layer) is ZeroLinear and state[prefix+'_anchor'].dtype != layer._anchor.dtype:
             raise CheckpointError('ZeroLinear state conflicts with its declared dtype')
+        if type(layer) is CTRFieldGraph:
+            _validate_ctr_field_order(layer, architecture, path)
         for name, expected in layer.named_parameters():
             value = state[prefix+name]
             if value.dtype != expected.dtype or not bool(torch.isfinite(value).all()):
@@ -813,12 +844,12 @@ class CheckpointManager:
                     raise CheckpointError('Incompatible checkpoint buffer aliases')
             _retie_buffers(candidate,groups)
         _validate_remapped_state(candidate)
-        _validate_remapped_state(candidate,state)
+        _validate_remapped_state(candidate, state, architecture=payload.get('architecture'))
         buffer_ties = _validate_tied_buffers(candidate,state)
         expected = candidate.state_dict()
         if not _same_state_shape(state, expected):
             raise CheckpointError('Checkpoint keys or tensor shapes do not match the architecture')
-        _validate_p3_state(candidate,state)
+        _validate_p3_state(candidate, state, payload.get('architecture'))
         from fedcore.algorithm.low_rank.architecture_checkpoint import validate_p5_state
         for path, layer in module_paths(candidate).items():
             try:
