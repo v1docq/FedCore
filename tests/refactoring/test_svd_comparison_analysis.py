@@ -92,6 +92,58 @@ def test_partial_baseline_export_and_duplicate_seed(tmp_path):
         analyze(source, tmp_path / "duplicate-output")
 
 
+@pytest.mark.parametrize("published", [False, True])
+def test_comparison_replays_both_layouts_and_links_layers_to_candidate(tmp_path, published):
+    source = tmp_path / "input"
+    stem = "mlp-seed-41"
+    run_path = source / "runs" / f"{stem}.json" if published else source / stem / "run.json"
+    run_path.parent.mkdir(parents=True)
+    timing_plan = {"dtype": "float32", "batch_size": 1, "repeats": 2, "threads": 1, "warmup": 2}
+    (source / "protocol.json").write_text(json.dumps({"study": "two cases", "timing": timing_plan}), encoding="utf-8")
+    quality = dict.fromkeys(("train", "calibration", "validation", "test"),
+        {"value": .8, "macro_f1": .7, "cross_entropy": .6,
+         "logit_error": {"relative_mse": .1}, "teacher_to_student_kl": .1})
+    baseline = {"case_id": "baseline", "method": "baseline", "cohort": "baseline", "status": "succeeded",
+                "source_baseline_hash": "checkpoint", "quality": quality, "storage": {"tensor_bytes": 100}}
+    records = []
+    for case in ("first", "second"):
+        artifact = {"sha256": case}
+        records.append(dict(baseline, method="svd", case_id=case, cohort="matched", level=1,
+                            budget={"whole_model_tensor_byte_budget": 100},
+                            isolated_layer_errors={"test": {"2": {"relative_mse": .1}}},
+                            export={"artifact": artifact}, timing_job=True))
+        timing_path = (source / "timing" / stem / f"{case}.json" if published
+                       else source / stem / case / "timing.json")
+        timing_path.parent.mkdir(parents=True, exist_ok=True)
+        timing = {"status": "succeeded", "artifact": artifact, "raw_inference_ms": [1., 3.],
+                  "profile": dict(timing_plan, dtype="torch.float32", runtime="torch.jit",
+                                  fresh_process=True, concurrency=1),
+                  "metrics": {"latency_p50_ms": 2., "latency_p95_ms": 2.9, "throughput_samples_s": 500.}}
+        timing_path.write_text(json.dumps(timing), encoding="utf-8")
+    run = {"architecture": "mlp", "seed": 41, "baseline_hash": "checkpoint", "gate": {"passed": True},
+           "baseline": baseline, "records": records}
+    run_path.write_text(json.dumps(run), encoding="utf-8")
+    observation = {"tree_rss_bytes": [100, 120]}
+    resources = [{"architecture": "mlp", "seed": 41, "resource_observations": observation}]
+    if published:
+        (source / "resource-observations.json").write_text(json.dumps(resources), encoding="utf-8")
+    else:
+        (run_path.parent / "resources.json").write_text(json.dumps(observation), encoding="utf-8")
+
+    result = analyze(source, tmp_path / "output")
+    assert result["counts"] == {"baselines": 1, "candidates": 2, "succeeded_candidates": 2, "timing_sessions": 2}
+    assert [row["row_id"] for row in result["layers"]] == ["mlp-s41-first", "mlp-s41-second"]
+    assert [row["row_id"] for row in result["rows"] if row["method"] != "baseline"] == [
+        row["row_id"] for row in result["layers"]]
+    assert json.loads((tmp_path / "output" / "resource-observations.json").read_text(encoding="utf-8")) == resources
+
+
+def test_comparison_rejects_an_input_without_any_runs(tmp_path):
+    (tmp_path / "protocol.json").write_text(json.dumps({"study": "missing runs"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="No comparison runs"):
+        analyze(tmp_path, tmp_path / "output")
+
+
 def test_timing_validates_artifact_and_profile_before_aggregating():
     plan = {"dtype": "float32", "batch_size": 1, "repeats": 2, "threads": 1, "warmup": 2}
     artifact = {"sha256": "candidate-script"}
