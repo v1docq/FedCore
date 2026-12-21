@@ -2,11 +2,19 @@
 import hashlib
 import ast
 import json
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
 
 from fedcore.experiments import compression_search_package as package
+
+
+def test_first_package_import_starts_without_ml_runtime():
+    code = ("import sys; import fedcore.experiments.compression_search_package; "
+            "assert not {'torch', 'numpy', 'sklearn', 'fedot', 'golem'}.intersection(sys.modules)")
+    subprocess.run([sys.executable, "-c", code], cwd=package.REPO, check=True, timeout=30)
 
 
 def prior_run(tmp_path):
