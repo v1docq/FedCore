@@ -89,7 +89,7 @@ CUDA-память взята из финального отчёта работн
 Wheel: `26fcf56c64c8b68dd6aa00879b16dc926193ed7f4159a01fc3b8e42e069fb913`.
 Численный протокол: `81e30bb6853080e2b6fedf966fc19f44cf717a8192988df5c3db552a3dd12010`.
 
-[HTML с данными и графиками](a100-pilot-2-report.html) · [первая прерванная попытка](A100_PILOT_1.md) · [исходный итог](results/a100-pilot-2-2026-10-22/raw/report.json) · [пересчёт](results/a100-pilot-2-2026-10-22/analysis/analysis.json).
+[HTML с данными и графиками](https://github.com/v1docq/FedCore/blob/8cfa54d2abdc1e56fc3dbbd457a06588fe4d6e52/docs/svd_compression/a100-pilot-2-report.html) · [первая прерванная попытка](A100_PILOT_1.md) · [исходный итог](https://github.com/v1docq/FedCore/blob/8cfa54d2abdc1e56fc3dbbd457a06588fe4d6e52/docs/svd_compression/results/a100-pilot-2-2026-10-22/raw/report.json) · [пересчёт](https://github.com/v1docq/FedCore/blob/8cfa54d2abdc1e56fc3dbbd457a06588fe4d6e52/docs/svd_compression/results/a100-pilot-2-2026-10-22/analysis/analysis.json).
 
 ## Причина ошибки и подготовленное исправление
 
