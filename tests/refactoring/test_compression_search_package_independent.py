@@ -311,12 +311,20 @@ def _historical_fixture(tmp_path, *, target_dtype=np.int64):
     return SimpleNamespace(data=raw, target=labels), archive, path
 
 
+def _pin_fixture(monkeypatch, path):
+    # Let the synthetic manifest pass the same byte check as a real archive.
+    from fedcore.experiments.compression_search_archive import HISTORICAL_MLP_SHA256
+
+    monkeypatch.setitem(HISTORICAL_MLP_SHA256, 41, hashlib.sha256(path.read_bytes()).hexdigest())
+
+
 @pytest.mark.parametrize("target_dtype", (np.int32, np.int64))
 def test_historical_loader_preserves_raw_label_hash_and_restores_archived_int64_roles(tmp_path, monkeypatch, target_dtype):
     import sklearn.datasets
     import fedcore.experiments.compression_search_evaluation as evaluation
 
-    raw, archive, _ = _historical_fixture(tmp_path, target_dtype=target_dtype)
+    raw, archive, path = _historical_fixture(tmp_path, target_dtype=target_dtype)
+    _pin_fixture(monkeypatch, path)
     before = raw.target.copy()
     raw_hash = hashlib.sha256(np.ascontiguousarray(raw.target).tobytes()).hexdigest()
     assert archive["data"]["metadata"]["target_sha256"] == raw_hash
@@ -338,7 +346,8 @@ def test_historical_roles_do_not_construct_test_tensors_until_explicit_finalizat
     import sklearn.datasets
     import fedcore.experiments.compression_search_evaluation as evaluation
 
-    raw, _, _ = _historical_fixture(tmp_path)
+    raw, _, path = _historical_fixture(tmp_path)
+    _pin_fixture(monkeypatch, path)
     monkeypatch.setattr(sklearn.datasets, "load_breast_cancer", lambda: raw)
     original_split, constructed = evaluation.TensorSplit, []
 
@@ -373,7 +382,10 @@ def test_historical_provenance_mismatches_stop_instead_of_resplitting(tmp_path, 
     else:
         data["metadata"]["preprocessing"]["mean"][0] += .25
     path.write_text(json.dumps(archive), encoding="utf-8")
-    with pytest.raises(evaluation.PackageFatal):
+    _pin_fixture(monkeypatch, path)
+    messages = {"raw_hash": "Historical raw dataset", "duplicate_id": "Historical roles overlap",
+                "preprocessing_fit_ids": "Historical role identifiers", "preprocessing_values": "Archived preprocessing"}
+    with pytest.raises(evaluation.PackageFatal, match=messages[tamper]):
         evaluation.historical_splits(41, tmp_path)
 
 
