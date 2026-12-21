@@ -1,6 +1,9 @@
 """Invariants for the real pretrained adapter, data roles and portable bundle."""
 import json
 from pathlib import Path
+import shutil
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -14,6 +17,119 @@ from fedcore.experiments.sparse_pretrained import (
     runtime_tensor_bytes,
 )
 from fedcore.experiments.measurement import tensor_state_bytes
+from fedcore.experiments import sparse_pretrained as v1
+
+
+def test_source_manifest_covers_loaded_files_in_active_directory(tmp_path):
+    source = tmp_path / "source"
+    names = ["model/config.json", "model/vocab.txt", "model/pytorch_model.bin"]
+    names += [f"data/wikitext-2-raw-v1/{s}-00000-of-00001.parquet" for s in ("train", "validation", "test")]
+    entries = []
+    for name in names:
+        path = source / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"input")
+        entries.append({"path": str(path), "sha256": file_hash(path), "bytes": path.stat().st_size})
+    weights = source / names[2]
+    torch.save(torch.zeros(2, 2), weights)
+    entries[2].update(sha256=file_hash(weights), bytes=weights.stat().st_size)
+    v1.write_json(source / "manifest.json", entries)
+    assert v1.verify_sources(source) == entries
+    copied = shutil.copytree(source, tmp_path / "copied")
+    torch.save(torch.ones(2, 2), copied / names[2])
+    with pytest.raises(ValueError):
+        v1.verify_sources(copied)
+    for entry, name in zip(entries, names):
+        entry["path"] = name
+    v1.write_json(copied / "manifest.json", entries)
+    with pytest.raises(ValueError, match="hash/size"):
+        v1.verify_sources(copied)
+    v1.write_json(source / "manifest.json", entries)
+    assert v1.verify_sources(source) == entries
+    for incomplete in (entries[:-1], [*entries, entries[1]], []):
+        v1.write_json(source / "manifest.json", incomplete)
+        with pytest.raises(ValueError):
+            v1.verify_sources(source)
+
+
+@pytest.mark.parametrize("race", ["memory", "enumeration"])
+def test_bounded_case_enforces_deadline_after_child_disappears(tmp_path, monkeypatch, race):
+    process = Mock(pid=100, returncode=0)
+    process.poll.side_effect = [None, None, 0]
+    parent, gone, live = Mock(), Mock(), Mock()
+    parent.memory_info.return_value.rss = 10
+    live.memory_info.return_value.rss = 70
+    vanished = v1.psutil.NoSuchProcess(101)
+    gone.memory_info.side_effect = vanished
+    parent.children.side_effect = [vanished if race == "enumeration" else [gone, live], [live]]
+    monkeypatch.setattr(v1.psutil, "Process", lambda pid: parent)
+
+    def launch(*args, **kwargs):
+        v1.write_json(tmp_path / "result.json", {"status": "succeeded"})
+        return process
+
+    monkeypatch.setattr(v1.subprocess, "Popen", launch)
+    clock = Mock()
+    clock.monotonic.side_effect = [0, 1, 601]
+    clock.time.return_value = 100
+    monkeypatch.setattr(v1, "time", clock)
+    row = v1.run_bounded_case(["worker"], tmp_path, 100, "dense", 17)
+    assert parent.children.call_count == 2
+    live.kill.assert_called_once()
+    process.kill.assert_called_once()
+    process.wait.assert_called_once()
+    assert row["observed_family_rss_max_bytes"] == 80
+    assert row["status"] == "failed" and "10 minutes" in row["reason"]
+    assert json.loads((tmp_path / "failed_worker_result.json").read_text()) == {"status": "succeeded"}
+
+
+@pytest.mark.parametrize("code,writes,success", [(7, False, False), (0, False, False), (7, True, False), (0, True, True)])
+def test_bounded_case_requires_current_result_and_clean_exit(tmp_path, monkeypatch, code, writes, success):
+    case = tmp_path / "dense_seed17"
+    old = {"status": "succeeded", "old": True}
+    v1.write_json(case / "result.json", old)
+    v1.write_json(case / "progress.json", old)
+    (case / "worker.log").write_text("first attempt")
+
+    def launch(*args, **kwargs):
+        if writes:
+            v1.write_json(case / "result.json", {"status": "succeeded", "new": True})
+        return SimpleNamespace(poll=lambda: code, wait=lambda: code, returncode=code)
+
+    monkeypatch.setattr(v1.subprocess, "Popen", launch)
+    row = v1.run_bounded_case(["worker"], case, 0, "dense", 17)
+    assert row["status"] == ("succeeded" if success else "failed")
+    assert "old" not in row
+    if success:
+        assert row["new"]
+    elif code:
+        assert "7" in row["reason"]
+    assert json.loads((case / "result.json").read_text()) == row
+    previous = Path(row["previous_attempt"])
+    assert json.loads((previous / "result.json").read_text()) == old
+    assert (previous / "worker.log").read_text() == "first attempt"
+
+
+def test_timing_audit_preserves_historical_reports_without_reload_hash(tmp_path):
+    report = tmp_path / "main/report.json"
+    v1.write_json(report, {"results": [{"method": "dense", "seed": 17, "status": "succeeded", "reload": {}}]})
+    original = report.read_bytes()
+    with pytest.raises(ValueError, match="manifest SHA-256"):
+        v1.audit_timing(tmp_path)
+    assert report.read_bytes() == original
+    assert not (tmp_path / "main/timing_audit").exists()
+
+
+def test_timing_rechecks_manifest_bytes_at_load(tmp_path):
+    bundle = tmp_path / "bundle"
+    v1.write_json(bundle / "files.json", {"config.json": {"sha256": "a" * 64}})
+    digest = file_hash(bundle / "files.json")
+    v1.write_json(tmp_path / "result.json", {"status": "succeeded", "transfer_gate": True,
+                                            "reload": {"bundle_manifest_sha256": digest}})
+    assert v1.timing_manifest(bundle) == digest
+    v1.write_json(bundle / "files.json", {"config.json": {"sha256": "b" * 64}})
+    with pytest.raises(ValueError, match="manifest"):
+        load_bundle(bundle, expected_manifest_sha256=digest)
 
 
 def test_article_heading_and_duplicate_role_invariants():
