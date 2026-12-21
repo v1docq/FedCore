@@ -70,3 +70,46 @@ def test_direct_admission_reports_partial_only_when_interrupted(tmp_path, monkey
         split_seed=19901, package_deadline=deadline, admission_deadline=deadline, compute_admission_deadline=deadline))
     assert result["partial"] is interrupted and result["stop_reason"] == "time_budget"
     assert bool(result["evaluations"]) is not interrupted
+
+
+def test_prepare_checks_all_three_archives_before_initialization(tmp_path, monkeypatch):
+    import numpy as np
+    import sklearn.datasets
+    from fedcore.experiments import compression_search_digits_evaluation as evaluate
+
+    x, y = np.zeros((1797, 64)), np.arange(1797, dtype=np.int64) % 10
+    data = SimpleNamespace(images=x, data=x, target=y)
+    monkeypatch.setattr(sklearn.datasets, "load_digits", lambda: data)
+    seen = []
+
+    def archive(repo, seed):
+        seen.append(seed)
+        return "record", str(seed), {"metadata": {"data_sha256": hashlib.sha256(x).hexdigest(),
+            "target_sha256": hashlib.sha256(y).hexdigest()}, "roles": {}}
+
+    def stop(job):
+        raise evaluate.DigitsDeadline
+
+    monkeypatch.setattr(worker, "_historical_cnn", archive)
+    monkeypatch.setattr(evaluate, "fresh_model", stop)
+    with pytest.raises(evaluate.DigitsDeadline):
+        worker._prepare(dict(repo=tmp_path, admission_deadline=time.perf_counter()+30))
+    assert seen == [41, 42, 43]
+
+
+def test_partial_admission_never_opens_main_search(tmp_path, monkeypatch):
+    from fedcore.experiments import compression_search_local2 as parent
+    import psutil
+
+    def fake_job(output, job, *_):
+        assert job["kind"] not in ("search", "oracle", "finalize")
+        path = output / (job["job"] + ".json")
+        parent.write_json(path, {"baseline_validation": {"accuracy": .95}})
+        status = "partial" if job["kind"] in ("admission", "matrix_admission") else "succeeded"
+        return dict(job=job["job"], status=status, result_path=path.as_posix())
+
+    monkeypatch.setattr(parent, "run_job", fake_job)
+    monkeypatch.setattr(parent.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout=""))
+    monkeypatch.setattr(psutil, "virtual_memory", lambda: SimpleNamespace(available=8*1024**3))
+    ledger = parent.run_package(tmp_path / "run")
+    assert ledger["status"] == "partial" and ledger["digits_skipped"]
