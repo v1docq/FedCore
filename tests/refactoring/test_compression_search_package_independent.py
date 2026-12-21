@@ -311,12 +311,20 @@ def _historical_fixture(tmp_path, *, target_dtype=np.int64):
     return SimpleNamespace(data=raw, target=labels), archive, path
 
 
+def _pin_fixture(monkeypatch, path):
+    # Let the synthetic manifest pass the same byte check as a real archive.
+    from fedcore.experiments.compression_search_archive import HISTORICAL_MLP_SHA256
+
+    monkeypatch.setitem(HISTORICAL_MLP_SHA256, 41, hashlib.sha256(path.read_bytes()).hexdigest())
+
+
 @pytest.mark.parametrize("target_dtype", (np.int32, np.int64))
 def test_historical_loader_preserves_raw_label_hash_and_restores_archived_int64_roles(tmp_path, monkeypatch, target_dtype):
     import sklearn.datasets
     import fedcore.experiments.compression_search_evaluation as evaluation
 
-    raw, archive, _ = _historical_fixture(tmp_path, target_dtype=target_dtype)
+    raw, archive, path = _historical_fixture(tmp_path, target_dtype=target_dtype)
+    _pin_fixture(monkeypatch, path)
     before = raw.target.copy()
     raw_hash = hashlib.sha256(np.ascontiguousarray(raw.target).tobytes()).hexdigest()
     assert archive["data"]["metadata"]["target_sha256"] == raw_hash
@@ -338,7 +346,8 @@ def test_historical_roles_do_not_construct_test_tensors_until_explicit_finalizat
     import sklearn.datasets
     import fedcore.experiments.compression_search_evaluation as evaluation
 
-    raw, _, _ = _historical_fixture(tmp_path)
+    raw, _, path = _historical_fixture(tmp_path)
+    _pin_fixture(monkeypatch, path)
     monkeypatch.setattr(sklearn.datasets, "load_breast_cancer", lambda: raw)
     original_split, constructed = evaluation.TensorSplit, []
 
@@ -373,7 +382,10 @@ def test_historical_provenance_mismatches_stop_instead_of_resplitting(tmp_path, 
     else:
         data["metadata"]["preprocessing"]["mean"][0] += .25
     path.write_text(json.dumps(archive), encoding="utf-8")
-    with pytest.raises(evaluation.PackageFatal):
+    _pin_fixture(monkeypatch, path)
+    messages = {"raw_hash": "Historical raw dataset", "duplicate_id": "Historical roles overlap",
+                "preprocessing_fit_ids": "Historical role identifiers", "preprocessing_values": "Archived preprocessing"}
+    with pytest.raises(evaluation.PackageFatal, match=messages[tamper]):
         evaluation.historical_splits(41, tmp_path)
 
 
@@ -643,3 +655,29 @@ def test_actual_evaluation_context_covers_source_data_roles_code_and_environment
     else:
         protocol_path.write_text(json.dumps({"environment": {"torch": "pinned-B"}}), encoding="utf-8")
     assert package._source_evaluator(job, TUNED_CATALOG)[2].context_sha256 != original
+
+
+@pytest.mark.parametrize("contract,prepared,executed", [
+    (False, False, True), (True, True, False), (False, True, True), (True, False, True),
+])
+def test_admissibility_logs_first_disagreement_and_stops(tmp_path, monkeypatch, contract, prepared, executed):
+    from fedcore.algorithm.low_rank import compression_composition as production
+    from fedcore.experiments import compression_composition_reference as reference
+    from fedcore.experiments.compression_search_evaluation import PackageFatal
+    from fedcore.experiments.compression_search_package import composition_job
+
+    monkeypatch.setattr(reference, "inspect_contract", lambda *_: SimpleNamespace(accepted=contract))
+    monkeypatch.setattr(production, "prepare_composition", lambda *_: object() if prepared else ValidationFailure(()))
+    calls = []
+
+    def execute(model, request):
+        calls.append(request)
+        return SimpleNamespace(accepted=True, rejection=None) if executed else execute_reference(model, _request("LP"))
+
+    monkeypatch.setattr(reference, "execute_reference", execute)
+    with pytest.raises(PackageFatal, match="structural_admissibility_disagreement"):
+        composition_job({"directory": tmp_path, "kind": "admissibility", "compute_admission_deadline": float("inf")})
+    assert len(calls) == 1
+    row = json.loads((tmp_path / "composition-events.jsonl").read_text(encoding="utf-8"))
+    assert (row["contract_accepted"], row["production_accepted"], row["execution_accepted"]) == (
+        contract, prepared, executed)

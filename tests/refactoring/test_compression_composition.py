@@ -7,13 +7,16 @@ import pytest
 import torch
 from torch import nn
 
+from fedcore.algorithm.low_rank import candidate_storage, compression_composition
 from fedcore.algorithm.low_rank.compression_composition import (
     AddResidual, CheckedComposition, CompositionRecipe, CompositionRequest,
     CompositionSuccess, FinalFormat, LowRank, MaterializeDense, PruneMask,
     QuantizeRemapped, Representation, execute_composition, prepare_composition,
 )
+from fedcore.algorithm.low_rank.coupled_layers import ReferenceAttention, ReferenceMLP
 from fedcore.algorithm.low_rank.low_rank_opt import LowRankModel
 from fedcore.algorithm.low_rank.plans import ValidationFailure
+from fedcore.algorithm.low_rank.projection_layers import CTRLinearSum, ReLUFactorizedLinear
 from fedcore.algorithm.low_rank.structured_layers import FactorizedLinear
 
 
@@ -207,3 +210,88 @@ def test_source_real_factors_require_bias_shape_and_dtype_compatible_with_weight
     output = prepare_composition(model, request(MaterializeDense(), LowRank(1)))
     assert type(output) is ValidationFailure
     assert output.violations[0].code == "UnsupportedCapability"
+
+
+@pytest.mark.parametrize("operation", [LowRank(2), QuantizeRemapped(), AddResidual(1)])
+def test_factor_parent_requires_dense_left_at_export_only(monkeypatch, operation):
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(7)
+        model = FactorizedLinear(8, 8, 4).eval()
+    request_left = CompositionRequest((CompositionRecipe("left", (operation,)),))
+    with monkeypatch.context() as patch:
+        patch.setattr(compression_composition, "_svd", lambda *args: pytest.fail("Unexpected SVD"))
+        patch.setattr(compression_composition, "_apply", lambda *args: pytest.fail("Unexpected transform"))
+        rejected = prepare_composition(model, request_left)
+    assert type(rejected) is ValidationFailure
+    assert rejected.violations[0].code == "UnsupportedExport"
+    assert rejected.violations[0].path == "left"
+    for path, steps in [("right", (operation,)), ("left", (operation, MaterializeDense()))]:
+        checked = prepare_composition(model, CompositionRequest((CompositionRecipe(path, steps),)))
+        assert type(checked) is CheckedComposition, checked
+        outcome = execute_composition(model, checked)
+        assert type(outcome) is CompositionSuccess, outcome
+        assert type(outcome.model.left) is nn.Linear
+        assert torch.isfinite(outcome.model(torch.eye(8))).all()
+
+
+def test_export_checks_every_alias_and_enclosing_checkpoint_constructor(monkeypatch):
+    with torch.random.fork_rng(devices=[]):
+        factors = FactorizedLinear(8, 8, 4)
+        alias = nn.Sequential(factors.left, factors)
+        mlp = ReferenceMLP(8, 8)
+        mlp.up_proj = FactorizedLinear(8, 8, 4)
+        cases = [
+            (alias, "0", LowRank(2), "1.left"),
+            (ReLUFactorizedLinear(8, 8, 4), "right", LowRank(2), "right"),
+            (CTRLinearSum({"x": 8}, 8), "blocks.x", LowRank(2), "blocks.x"),
+            (mlp, "up_proj.right", LowRank(2), "up_proj.right"),
+            (mlp, "down_proj", AddResidual(1), "down_proj"),
+            (ReferenceAttention(8, 2, 2, 4), "q_proj", QuantizeRemapped(), "q_proj"),
+        ]
+    monkeypatch.setattr(compression_composition, "_apply", lambda *args: pytest.fail("Unexpected transform"))
+    for model, path, operation, failed_path in cases:
+        checked = prepare_composition(model, CompositionRequest((CompositionRecipe(path, (operation,)),)))
+        assert type(checked) is ValidationFailure, path
+        assert checked.violations[0].code == "UnsupportedExport"
+        assert checked.violations[0].path == failed_path
+
+
+@pytest.mark.parametrize("path", ["", "up_proj"])
+def test_root_and_reference_linear_allow_real_factors(path):
+    with torch.random.fork_rng(devices=[]):
+        model = ReferenceMLP(8, 8) if path else nn.Linear(8, 8)
+    checked = prepare_composition(model, CompositionRequest((CompositionRecipe(path, (LowRank(2),)),)))
+    assert type(checked) is CheckedComposition, checked
+    outcome = execute_composition(model, checked)
+    assert type(outcome) is CompositionSuccess, outcome
+    assert type(outcome.model.get_submodule(path)) is FactorizedLinear
+    assert torch.isfinite(outcome.model(torch.eye(8))).all()
+
+
+@pytest.mark.parametrize("count,rows,cols", [(2, 4, 4), (16, 8192, 512)])
+def test_peak_includes_staged_replacements_and_final_checkpoint(monkeypatch, count, rows, cols):
+    dimensions = ((cols, rows), (rows, cols)) * (count // 2)
+    with torch.random.fork_rng(devices=[]):
+        model = nn.Sequential(*(FactorizedLinear(n, m, 1, bias=False, dtype=torch.float64)
+                                for n, m in dimensions)).eval()
+    recipes = tuple(CompositionRecipe(str(i), (MaterializeDense(),)) for i in range(count))
+    rss = 128 * 1024**2
+    process = SimpleNamespace(memory_info=lambda: SimpleNamespace(rss=rss))
+    monkeypatch.setattr(candidate_storage, "psutil", SimpleNamespace(Process=lambda pid: process))
+    monkeypatch.setattr(compression_composition, "_apply", lambda *args: pytest.fail("Unexpected decode"))
+
+    dense_bytes = 8 * rows * cols
+    source_bytes = count * 8 * (rows + cols)
+    workspace = 64 * (rows * cols + cols**2)
+    # Small case is limited by the last decode, large case by checkpoint reload.
+    staged = 6 * source_bytes + (count - 1) * dense_bytes + workspace
+    final = 6 * count * dense_bytes
+    threshold = rss + 64 * 1024**2 + max(staged, final)
+    single_scope_limit = rss + 64 * 1024**2 + 6 * source_bytes + workspace
+    for limit in [threshold - 1, single_scope_limit]:
+        checked = prepare_composition(model, CompositionRequest(recipes, max_peak_bytes=limit))
+        assert type(checked) is ValidationFailure
+        assert checked.violations[0].code == "ResourceLimitExceeded"
+    accepted = prepare_composition(model, CompositionRequest(recipes, max_peak_bytes=threshold))
+    assert type(accepted) is CheckedComposition, accepted
+    assert accepted.expected_storage_bytes == count * dense_bytes

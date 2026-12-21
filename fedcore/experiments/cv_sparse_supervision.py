@@ -102,8 +102,7 @@ def supervise(data_root, output_root, manifest, *, continuation_parent=None, par
     if any(path.exists() for path in (state_path, tape_path, console_path)):
         raise ValueError('Preserve previous supervision evidence; choose a new output name')
     lock = output.parent / '.fedcore-sparse-cv.lock'
-    with lock.open('x', encoding='utf-8') as stream:
-        stream.write(str(os.getpid()))
+    locked = False
     child = None
     owned_pgid = None
     timer = None
@@ -120,8 +119,27 @@ def supervise(data_root, output_root, manifest, *, continuation_parent=None, par
     def timer_stop():
         expire_owned_worker(child, owned_pgid, deadline_fired)
 
+    # Never interrupt Popen between creating the session and recording its pgid.
+    stopping = False
+
+    def request_stop(signum, frame):
+        nonlocal stopping
+        stopping = True
+
+    def finish_stop():
+        stop_owned()
+        state.update(status='stopped', reason='SIGTERM',
+                     returncode=child.wait(timeout=8) if child is not None else None)
+        return 128 + signal.SIGTERM
+
+    previous = signal.signal(signal.SIGTERM, request_stop)
     try:
+        with lock.open('x', encoding='utf-8') as stream:
+            stream.write(str(os.getpid()))
+        locked = True
         preflight = gpu_processes()
+        if stopping:
+            return finish_stop()
         state['preflight_gpu_processes'] = preflight
         if preflight:
             state.update(status='not_started', reason='gpu_not_free')
@@ -157,7 +175,7 @@ def supervise(data_root, output_root, manifest, *, continuation_parent=None, par
                 while True:
                     code = child.poll()
                     rss, count = None, None
-                    if code is None:
+                    if code is None and not stopping:
                         try:
                             if process is None:
                                 process = psutil.Process(child.pid)
@@ -173,6 +191,9 @@ def supervise(data_root, output_root, manifest, *, continuation_parent=None, par
                                 continue
                         except (psutil.AccessDenied, RuntimeError, OSError, subprocess.TimeoutExpired):
                             failures += 1
+                        code = child.poll()
+                    if code is None and stopping:
+                        return finish_stop()
                     elapsed = time.perf_counter() - began
                     observation = ProcessObservation(code, elapsed, rss, count, failures)
                     action = monitor_action(observation, max_seconds=limit, max_rss_bytes=16 * 1024**3)
@@ -197,11 +218,16 @@ def supervise(data_root, output_root, manifest, *, continuation_parent=None, par
         if timer is not None:
             timer.cancel()
         stop_owned()
-        state['elapsed_seconds'] = time.perf_counter() - began
-        _atomic(state_path, state)
-        # Remove only the lock created by this invocation.
-        if lock.is_file() and lock.read_text(encoding='utf-8') == str(os.getpid()):
-            lock.unlink()
+        try:
+            if locked:
+                state['elapsed_seconds'] = time.perf_counter() - began
+                _atomic(state_path, state)
+        finally:
+            try:
+                if locked and lock.is_file() and lock.read_text(encoding='utf-8') == str(os.getpid()):
+                    lock.unlink()
+            finally:
+                signal.signal(signal.SIGTERM, previous)
 
 
 def main(argv=None):

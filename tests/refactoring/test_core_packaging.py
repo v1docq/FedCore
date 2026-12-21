@@ -90,6 +90,8 @@ REQUIRED = {
     'fedcore/experiments/protocol.py',
     'fedcore/experiments/runner.py',
     'fedcore/experiments/scenarios.py',
+    'fedcore/experiments/sparse_pretrained.py',
+    'fedcore/experiments/sparse_pretrained_v2.py',
     'fedcore/interfaces/search_trace.py',
     'fedcore/architecture/comptutaional/devices.py',
     'fedcore/repository/data/compression_model_repository.json',

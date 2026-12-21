@@ -46,4 +46,4 @@ $$
 
 Восемь малых сценариев доступны через `python -m examples.low_rank_ann.dobi_remapping --output local-dobi-remapping`: два направления прямоугольной матрицы, квадратный случай, float16/bfloat16, полный и нулевой ранги, исходное представление и ограничение байтов. Они проверяют публичный API, сохранение, загрузку, фиксированный TorchScript, неизменность исходной модели и независимый подсчёт байтов.
 
-Окончательные [проверки](VALIDATION_DOBI_REMAPPING.md), [независимая проверка](REVIEW_DOBI_REMAPPING.md) и [численные результаты с хешами](dobi-remapping-results.json) описывают подтверждённый объём реализации.
+Окончательные [проверки](VALIDATION_DOBI_REMAPPING.md), [независимая проверка](REVIEW_DOBI_REMAPPING.md) и [численные результаты с хешами](https://github.com/v1docq/FedCore/blob/8cfa54d2abdc1e56fc3dbbd457a06588fe4d6e52/docs/svd_compression/dobi-remapping-results.json) описывают подтверждённый объём реализации.

@@ -228,6 +228,8 @@ def _validate(workflow):
         fail("InvalidSchedule", "groups", f"Declare between one and {MAX_GROUPS} finite actions without loops or recovery")
     keys, regions, previous = set(), set(), []
     reads = tuple(storage.storage_id for storage in workflow.source_inventory)
+    requires_grad = {view.path: view.requires_grad for storage in workflow.source_inventory
+                     for view in storage.views if view.category == "parameter"}
     for group in workflow.groups:
         if type(group) is not GroupPlan:
             fail("InvalidGroup", "groups", "Typed GroupPlan records are required")
@@ -265,6 +267,12 @@ def _validate(workflow):
             if len(binding.input.indices) != inputs or len(binding.output.indices) != outputs:
                 fail("CoordinateMismatch", step.operator.path, "Coordinate cardinalities must match the operator's actual external axes")
         if type(request.method_spec) is BasisSharing:
+            flags = {requires_grad.get(f"{path}.weight") for path in request.target_paths}
+            if None in flags:
+                fail("InvalidStorage", request.key, "Every shared-basis consumer needs a registered weight")
+            if len(flags) != 1:
+                fail("UnsupportedCapability", request.key,
+                     "A shared basis requires identical weight.requires_grad flags across consumers")
             if request.rank > min(group.transform.steps[0].operator.shape[1],
                                   sum(step.operator.shape[0] for step in group.transform.steps)):
                 fail("InvalidRank", request.key, "Shared rank exceeds the stacked matrix dimensions")
