@@ -946,6 +946,12 @@ class CheckpointManager:
         if not isinstance(candidate, nn.Module):
             raise CheckpointError('The architecture factory must return torch.nn.Module')
         _precheck_cv_checkpoint(candidate)
+        if (model is not None or model_factory is not None) and ('format' in payload or 'architecture' in payload):
+            from fedcore.algorithm.pruning.sparse.cv_checkpoint import validate_cv_target
+            try:
+                validate_cv_target(candidate, payload.get('architecture'))
+            except (TypeError, ValueError) as error:
+                raise CheckpointError('Supplied model does not match the saved CV architecture') from error
         from fedcore.algorithm.low_rank.topology import inspect_topology, module_paths, parameter_paths, TopologyError
         from fedcore.algorithm.low_rank.svd_tools import retie_parameters, validate_svd_parameter_types, validate_tied_state
         from fedcore.models.network_impl.decomposed_layers import IDecomposed

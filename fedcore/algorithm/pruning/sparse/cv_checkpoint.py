@@ -12,9 +12,23 @@ def describe_cv(model):
         return None
     validate_cv_model(model)
     validate_cv_state(model, model.state_dict())
-    config = json.loads(json.dumps(model.representation_config(), allow_nan=False))
+    return _descriptor(model)
+
+
+def _descriptor(model):
     return {"type": "CVArchitecture", "architecture": "CifarResNet18", "version": 1,
-            "config": config, "dtype": str(model.conv1.weight.dtype)}
+            "config": model.representation_config(), "dtype": str(model.conv1.weight.dtype)}
+
+
+def validate_cv_target(model, description):
+    """Bind a prechecked target to the saved coordinates, which are absent from state_dict."""
+    if type(model) is not CifarResNet18:
+        if isinstance(description, dict) and description.get("type") == "CVArchitecture":
+            raise ValueError("A CIFAR checkpoint requires a CifarResNet18 target")
+        return
+    # JSON comparison distinguishes Boolean and integer coordinates such as True and 1.
+    if json.dumps(description, sort_keys=True, allow_nan=False) != json.dumps(_descriptor(model), sort_keys=True):
+        raise ValueError("The supplied CV architecture differs from the saved descriptor")
 
 
 def build_cv(description):
