@@ -112,13 +112,16 @@ def store_job(output, job, result=None, *, evaluations=(), trace=(), composition
 
 
 def test_build_analysis_reconstructs_deadline_archive_and_exact_byte_pairs(tmp_path):
+    from fedcore.experiments.compression_search_protocol import catalog_by_id
+
     jobs = [{"job": "oracle-41", "kind": "oracle", "model_seed": 41, "worker_started_at": 1},
         *({"job": f"search-41-time-11-{mode}", "kind": "search", "model_seed": 41,
             "search_seed": 11, "mode": mode, "budget": "time",
             **({"worker_started_at": 100} if mode in "RT" else {})} for mode in "RTE")]
     write_json(tmp_path / "protocol.json", {"protocol_sha256": "frozen", "jobs": jobs})
     write_json(tmp_path / "resource-ledger.json", {"status": "stopped", "jobs": [], "elapsed_seconds": 150})
-    oracle = [evaluation(f"oracle-{index}", .2, 12_488, 2 + index, attempt=index) for index in range(80)]
+    oracle = [evaluation(solution_id, .2, 12_488, 2 + index, attempt=index)
+              for index, solution_id in enumerate(catalog_by_id(), 1)]
     store_job(tmp_path, jobs[0], {"model_seed": 41, "evaluations": oracle}, evaluations=oracle)
     r = [evaluation("r", 1., 39_112, 120), evaluation("late", .01, 12_488, 131, attempt=2)]
     t = [evaluation("t", .8, 39_112, 125)]

@@ -191,8 +191,10 @@ def execute_workflow(model, calibration, workflow, *, store=None, phase_callback
                         workspace=options.max_workspace_bytes, peak=options.max_peak_bytes, reserve=reserve,
                         clone_inputs=False))
                 output_width = layer.out_features
+                # Reserve the logical matrix before _matrix reconstructs any factors.
+                matrix_entries = layer.in_features * output_width
                 needed = (rows.numel()*8*4 + rows.shape[0]*output_width*8*4
-                          + 8*output_width*output_width*8 + layer.weight.numel()*8*8)
+                          + 8*output_width*output_width*8 + matrix_entries*8*8)
                 if needed > options.max_workspace_bytes:
                     return ResourceFailure("ResourceLimitExceeded", "Named AFM output, covariance and solve buffers exceed workspace")
                 storage_guard(needed, options.max_peak_bytes)
@@ -235,6 +237,7 @@ def execute_workflow(model, calibration, workflow, *, store=None, phase_callback
                 "completed_at": None, "state": "started"})
         work = clone_preserving_storages(model, max_peak_bytes=options.max_peak_bytes)
         work = replace_modules_atomically(work, replacements)
+        _explicit_encoder_graph(work, only_missing_weights=True)
         inventory = capture_inventory(work)
         actual_bytes = inventory_cost(inventory, "bytes")
         actual_elements = inventory_cost(inventory, "parameters") if all(record.elements is not None for record in inventory) else None
