@@ -2,6 +2,8 @@
 
 No runtime monkeypatches or v1 global changes. Logit checks visit every element
 one window at a time; only pre-transfer reference windows are written to disk.
+The final timing pass requires the bundle manifest SHA-256 recorded at reload.
+Historical results lacking that digest remain readable but cannot be retimed.
 """
 from __future__ import annotations
 
@@ -410,11 +412,13 @@ def reload_worker(bundle, data, destination, stage):
     validate_worker_destination(data, destination, file=True)
     if not bundle.resolve().is_relative_to(data.parent.resolve()):
         raise ValueError("Bundle must belong to the active v2 series")
+    digest = file_hash(bundle / "files.json")
     started = time.perf_counter()
     # load_bundle constructs from saved config only, never calls load_source or
     # from_pretrained, and validates strict admitted surrounding state/aliases.
-    model = v1.load_bundle(bundle)
+    model = v1.load_bundle(bundle, expected_manifest_sha256=digest)
     result = {"load_seconds": time.perf_counter()-started, "source_factory_used": False,
+              "bundle_manifest_sha256": digest,
               "source_weights_used": False, "model_tensor_bytes": tensor_state_bytes(model),
               "runtime_whole_model_tensor_bytes": v1.runtime_tensor_bytes(model), "parity": {}}
     for role in (("validation", "test") if stage == "main" else ("validation",)):
@@ -484,7 +488,7 @@ def candidate_worker(source, destination, data, method, seed, stage):
         result["bundle"] = v1.save_bundle(model, bundle, layers, source)
         write_json(destination/"series_specification.json", {"version": VERSION, "bundle_schema": v1.VERSION,
             "method": method, "seed": seed, "layers": layers, "method_evidence": evidence,
-            "protocol_json_sha256": result["protocol_json_sha256"], "bundle_manifest_sha256": file_hash(bundle/"files.json")})
+            "protocol_json_sha256": result["protocol_json_sha256"], "bundle_manifest_sha256": result["bundle"]["manifest_sha256"]})
         result["frozen_specification_sha256"] = file_hash(destination/"series_specification.json")
         rows = v1.collect_inputs(model, cal, layers)
         exports = {str(i): measure_artifact(model.bert.encoder.layer[i].intermediate, rows[i][:64],
@@ -511,6 +515,8 @@ def candidate_worker(source, destination, data, method, seed, stage):
         if completed.returncode:
             raise ValueError("Fresh-process bundle reload failed")
         reload = json.loads((destination/"reload.json").read_text(encoding="utf-8"))
+        if reload["bundle_manifest_sha256"] != result["bundle"]["manifest_sha256"]:
+            raise ValueError("Reloaded bundle manifest differs from frozen specification")
         result.update(reload=reload, transfer_gate=True, status="succeeded")
     except Exception as error:
         result.update(status="failed", reason=str(error), error_type=type(error).__name__, traceback=traceback.format_exc())
@@ -542,12 +548,13 @@ def timing_worker(bundle, data, destination):
     validate_worker_destination(data, destination)
     if not bundle.resolve().is_relative_to(data.parent.resolve()):
         raise ValueError("Bundle must belong to the active v2 series")
+    digest = v1.timing_manifest(bundle)
     started = time.perf_counter()
-    model = v1.load_bundle(bundle)
+    model = v1.load_bundle(bundle, expected_manifest_sha256=digest)
     load_seconds = time.perf_counter()-started
     split = load_role(data, "validation")
     result = {"status": "succeeded", "timing": v1.time_full_model(model, split.x[:1], 10), "load_seconds": load_seconds,
-              "quality_evaluated": False, "source_factory_used": False, "bundle_manifest_sha256": file_hash(bundle/"files.json")}
+              "quality_evaluated": False, "source_factory_used": False, "bundle_manifest_sha256": digest}
     # Every loaded FFN is measured again in the same final shuffled pass.
     layers = json.loads((bundle/"bundle.json").read_text())["layers"]
     example = torch.linspace(-2, 2, 64*256).reshape(64, 256)
@@ -631,6 +638,8 @@ def run_study(source, output):
                        "--data", str(data), "--output", str(destination)]
             measured = v1.run_bounded_case(command, destination, started, row["method"], row["seed"])
             measured.update(method=row["method"], seed=row["seed"])
+            v1.check_timing_manifest(row, measured, "bundle_manifest_sha256")
+            write_json(destination / "result.json", measured)
             timing["results"].append(measured)
             write_json(output/"timing/report.json", timing)
         baseline = next((r for r in timing["results"] if r["method"] == "dense" and r["status"] == "succeeded"), None)
