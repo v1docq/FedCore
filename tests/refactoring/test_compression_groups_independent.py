@@ -385,6 +385,32 @@ def _forbid_effects(monkeypatch):
     monkeypatch.setattr(torch.linalg, "svd", forbidden)
 
 
+@pytest.mark.parametrize("frozen", [0, 2])
+def test_shared_basis_rejects_mixed_weight_trainability_before_copy(monkeypatch, frozen):
+    model, inputs = _basis_case()
+    model[frozen].weight.requires_grad_(False)
+    before = _owned_state(model, inputs)
+    _forbid_effects(monkeypatch)
+    with pytest.raises(GroupedWorkflowError, match="requires_grad") as caught:
+        _prepare(model, inputs, _basis_requests(model))
+    assert _codes(caught.value) == {"UnsupportedCapability"}
+    _assert_owned_state(model, inputs, before)
+
+
+@pytest.mark.parametrize("trainable", [False, True])
+def test_shared_basis_preserves_uniform_weight_and_independent_bias_flags(trainable):
+    model, inputs = _basis_case()
+    for index in (0, 2):
+        model[index].weight.requires_grad_(trainable)
+    model[0].bias.requires_grad_(False)
+    workflow = _prepare(model, inputs, _basis_requests(model))
+    result = _execute(model, inputs, workflow).model
+    assert result[0].right is result[2].right
+    assert result[0].right.requires_grad is trainable
+    assert result[0].left.requires_grad is result[2].left.requires_grad is trainable
+    assert not result[0].bias.requires_grad and result[2].bias.requires_grad
+
+
 @pytest.mark.parametrize("mutation", ["partial", "wrong_basis", "permuted_coordinates", "missing_coordinates"])
 def test_declared_group_closure_and_coordinate_identity_are_checked_before_copy(monkeypatch, mutation):
     model, inputs = _basis_case()
@@ -697,6 +723,39 @@ def test_workflow_contains_frozen_metadata_and_no_runtime_resources():
             assert value is None or isinstance(value, (str, bool, int, float))
 
     check(workflow)
+
+
+@pytest.mark.parametrize("spec", [DRONE(), SVDLLMV1()])
+@pytest.mark.parametrize("dtype,limit_kib", [(torch.float32, 256), (torch.float64, 256),
+                                             (torch.float32, 768)])
+def test_sequential_workspace_includes_all_observed_output_rows(monkeypatch, spec, dtype, limit_kib):
+    import fedcore.algorithm.low_rank.grouped_execution as grouped
+
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(127)
+        model = nn.Sequential(nn.Linear(2, 16, dtype=dtype))
+        inputs = torch.randn(64, 64, 2, dtype=dtype)
+    requests = _sequential_requests(model, spec, paths=("0",))
+    store = StatisticsStore(1024)
+    # Keep one completed transaction so a rollback cannot just clear the store.
+    prior = _prepare(model, inputs[:1], requests)
+    execute_grouped_workflow(model, inputs[:1], prior, store=store)
+    refs, used = store.refs, store.used_bytes
+    assert refs and used
+    before = _owned_state(model, inputs)
+    # Collection fits. One float64 output takes 4096 * 16 * 8 bytes (512 KiB).
+    # Even the larger limit cannot hold both a residual and its square.
+    workflow = _prepare(model, inputs, requests, max_workspace_bytes=limit_kib * 1024)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("The output matrices exceed workspace before the solve starts")
+
+    monkeypatch.setattr(grouped, "_solve_group", forbidden)
+    with pytest.raises(GroupedWorkflowError) as caught:
+        execute_grouped_workflow(model, inputs, workflow, store=store)
+    assert _codes(caught.value) == {"ResourceLimitExceeded"}
+    assert store.refs == refs and store.used_bytes == used
+    _assert_owned_state(model, inputs, before)
 
 
 @pytest.mark.parametrize("spec,copies", [(DRONE(), 1), (SVDLLMV1(), 2)])

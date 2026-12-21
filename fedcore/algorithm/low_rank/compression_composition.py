@@ -21,8 +21,11 @@ from torch.nn.utils import prune
 from .candidate_storage import (CandidateStorageError, PhysicalStorage,
     capture_inventory, clone_preserving_storages, inventory_cost,
     inventory_fingerprint, storage_guard)
+from .coupled_layers import ReferenceAttention, ReferenceMLP
 from .dobi_remapping import RemappedLinear, remapped_tensor_bytes
 from .plans import ValidationFailure, Violation, _metadata_only
+from .projection_layers import (FixedProjectorLinear, CenteredPCAEmbedding,
+    CTRLinearSum, CTRFieldGraph, ReLUFactorizedLinear)
 from .structured_layers import FactorizedLinear, ResidualLinear
 from .structured_profiles import FactorPair, _svd
 from .topology import module_paths, replace_modules_atomically
@@ -314,10 +317,7 @@ def _source(model):
     # constructor descriptor would otherwise omit. Do this before state_dict
     # or any constructor-specific representation methods can be invoked.
     from .structured_layers import SharedBasisLinear, GroupedEmbedding, GroupedLMHead
-    from .coupled_layers import ReferenceAttention, ReferenceMLP
     from .learned_layers import ZeroLinear
-    from .projection_layers import (FixedProjectorLinear, CenteredPCAEmbedding,
-        CTRLinearSum, CTRFieldGraph, ReLUFactorizedLinear)
     constructors = (nn.Linear, nn.Conv1d, nn.Conv2d, nn.Embedding, nn.ReLU,
         nn.Identity, nn.Sigmoid, nn.Tanh, nn.Flatten, nn.Dropout, nn.Sequential,
         nn.ModuleDict, nn.ParameterList, nn.ModuleList, FactorizedLinear,
@@ -371,11 +371,37 @@ def _roundtrip(model, expected_inventory):
     return payload, restored, inventory
 
 
+def _check_export_position(paths, aliases, representation):
+    """Check all write positions against the enclosing checkpoint constructors."""
+    if representation in (Representation.DENSE, Representation.DENSE_MASKED):
+        return
+    references = (ReferenceAttention, ReferenceMLP)
+    for path in aliases:
+        if not path:
+            continue
+        parent_path, _, name = path.rpartition(".")
+        parent = paths[parent_path]
+        owner = paths[parent_path.rpartition(".")[0]] if parent_path else None
+        if type(parent) in references and representation is not Representation.REAL_FACTORS:
+            _refuse("UnsupportedExport", path, "Reference projections require dense Linear or real factors")
+        # FactorizedLinear reads its bias from left. Reference projections and
+        # ReLU factors also require both children to reload as dense Linear.
+        if (type(parent) is FactorizedLinear and (name == "left" or type(owner) in references)
+                or type(parent) is ReLUFactorizedLinear or type(owner) is CTRLinearSum):
+            _refuse("UnsupportedExport", path, "This checkpoint position requires a final dense Linear")
+
+
+def _checkpoint_reserve(tensor_bytes):
+    # Allow for owned tensors, state copies, byte streams and restored state
+    # using the same conservative estimate for source and final round trips.
+    return 6 * tensor_bytes
+
+
 def _prepare(model, request):
     _request(request)
     paths, inventory, source = _source(model)
-    source_bytes = inventory_cost(inventory, "bytes")
-    storage_guard(6 * source_bytes, request.max_peak_bytes)
+    source_reserve = _checkpoint_reserve(inventory_cost(inventory, "bytes"))
+    storage_guard(source_reserve, request.max_peak_bytes)
     affected, transitions, removed, added = set(), [], set(), 0
     for recipe_index, recipe in enumerate(request.recipes):
         if recipe.path not in paths:
@@ -395,18 +421,21 @@ def _prepare(model, request):
                 records.append(record)
                 removed.add(record.storage_id)
         state = _inspect_operator(operator, recipe.path, sum(record.nbytes for record in records))
-        # SVD double workspaces, decoded matrices and an original-scope reference
-        # coexist. This is a conservative declared floor, not a measured peak.
+        # Earlier replacements remain live while this scope uses its SVD
+        # workspace, decoded matrices and original-scope reference.
         entries = state.in_features * state.out_features
-        storage_guard(6 * source_bytes + 64 * (entries + min(state.in_features, state.out_features)**2), request.max_peak_bytes)
+        workspace = 64 * (entries + min(state.in_features, state.out_features)**2)
+        storage_guard(source_reserve + added + workspace, request.max_peak_bytes)
         for step_index, operation in enumerate(recipe.steps):
             output = _transition(state, operation, f"{recipe.path}.steps[{step_index}]")
             transitions.append(CompositionTransition(recipe_index, step_index, recipe.path, operation, state, output))
             state = output
+        _check_export_position(paths, aliases, state.representation)
         added += state.storage_bytes
     expected = sum(record.nbytes for record in inventory if record.storage_id not in removed) + added
     if request.max_storage_bytes is not None and expected > request.max_storage_bytes:
         _refuse("BudgetExceeded", "request.max_storage_bytes", f"Final physical tensor storage needs {expected} bytes including packed codes, scales, tails, bias, maps, indices, residuals and unchanged shared storage")
+    storage_guard(_checkpoint_reserve(expected), request.max_peak_bytes)
     # Prove that unchanged state is representable before running any transform.
     with torch.random.fork_rng(devices=[]):
         _roundtrip(model, inventory)
@@ -525,7 +554,9 @@ def execute_composition(model, workflow):
                         type(transition.operation).__name__, transition.input_state.representation,
                         expected.representation, transition.input_state.storage_bytes, actual.storage_bytes, semantics))
                 replacements[recipe.path] = layer
+                del original
             work = replace_modules_atomically(work, replacements)
+            del paths  # Release the replaced source operators before checkpointing.
             inventory = capture_inventory(work)
             cost = inventory_cost(inventory, "bytes")
             if cost != workflow.expected_storage_bytes:
