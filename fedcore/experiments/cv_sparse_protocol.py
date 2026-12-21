@@ -5,6 +5,13 @@ from dataclasses import asdict, dataclass
 import hashlib
 import json
 import math
+from pathlib import Path
+
+
+def validate_continuation_output(parent_root, output_root):
+    root, output = Path(parent_root).resolve(), Path(output_root).resolve()
+    if output.is_relative_to(root) or root.is_relative_to(output):
+        raise ValueError('Continuation and immutable parent require disjoint output trees')
 
 
 STAGES = (
