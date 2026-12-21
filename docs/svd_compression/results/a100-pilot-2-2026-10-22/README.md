@@ -8,11 +8,18 @@
 
 Общий расход — первая попытка плюс полное внешнее время повторной. Единственный повтор разрешён пользователем; его внешний предел 13020 секунд включает резерв завершения, исходный общий предел — 14400 секунд. Численный протокол и wheel не менялись. Исходники внешнего ограничителя опубликованы в raw с хешем в квитанции запуска.
 
-Повторный анализ требует Python 3.10 и NumPy. Из этого каталога:
+Для повторного анализа нужны Python 3.10, NumPy и полный каталог `raw/` из [архива №140](https://github.com/v1docq/FedCore/tree/8cfa54d2abdc1e56fc3dbbd457a06588fe4d6e52/docs/svd_compression/results/a100-pilot-2-2026-10-22). В рабочей копии есть только часть данных. Шаблон `tools/a100-retry-report.template.html` поставляется рядом с генератором и совпадает с файлом из архива.
+
+Выполните команды из корня репозитория. Распакуйте архив в новый каталог, чтобы сохранить исходные байты файлов, включая переводы строк. Если указанная ревизия уже доступна локально, пропустите `git fetch`.
 
 ```powershell
-python tools/analyze_retry_pilot.py raw C:/path/to/new-analysis
-python tools/build_retry_report.py raw C:/path/to/new-analysis C:/path/to/new-report
+git fetch origin refs/pull/140/head
+$pilot = 'docs/svd_compression/results/a100-pilot-2-2026-10-22'
+$work = New-Item -ItemType Directory -Path C:/path/to/new-retry
+git archive --format=tar --output="$work/evidence.tar" 8cfa54d2abdc1e56fc3dbbd457a06588fe4d6e52 -- "$pilot/raw"
+tar -xf "$work/evidence.tar" -C "$work"
+python "$pilot/tools/analyze_retry_pilot.py" "$work/$pilot/raw" "$work/analysis"
+python "$pilot/tools/build_retry_report.py" "$work/$pilot/raw" "$work/analysis" "$work/report"
 ```
 
 Каталоги вывода должны быть новыми. Для локальных ссылок MD/HTML размещаются рядом с `docs/svd_compression/SPARSE_CV_A100_PLAN.md` и каталогом `results`. Анализ не создаёт предсказаний и не открывает CUDA-контекст. Инструмент экспорта и запускатель сохраняются для аудита происхождения; публикация команд не разрешает новые эксперименты.
