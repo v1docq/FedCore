@@ -150,3 +150,84 @@ def test_all_failed_callbacks_are_typed_charged_and_bounded():
     assert 0 < result["charged_evaluations"] <= 2
     assert result["failure_count"] == result["charged_evaluations"]
     assert all(event["fitness"] is None for event in result["trace"] if event["event"] == "evaluated")
+
+
+def _afm(model, data, path):
+    choice = AffinePCAChoice(1)
+    space = prepare_grammar_space(model, data, alternatives={path: (choice,)})
+    assert not isinstance(space, ValidationFailure), space
+    genotype = CompressionGenotype((ScopeGene((path,), choice),))
+    result = execute_workflow(model, data, compile_genotype(genotype, space))
+    assert type(result) is WorkflowSuccess, result
+    return result.model
+
+
+@pytest.mark.parametrize("target", ["linear1", "linear2"])
+@torch.no_grad()
+def test_afm_executes_returned_encoder_without_hooks(target):
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(17)
+        model = nn.Sequential(*(nn.TransformerEncoderLayer(
+            4, 2, dim_feedforward=8, batch_first=True, dropout=0.) for _ in range(2))).eval()
+        data = torch.randn(5, 3, 4)
+    source_dispatch = [layer.activation_relu_or_gelu for layer in model]
+    compressed = _afm(model, data, f"0.{target}")
+    assert [layer.activation_relu_or_gelu for layer in model] == source_dispatch
+    assert compressed[1].activation_relu_or_gelu == source_dispatch[1]
+    layer = compressed[0]
+    assert not layer.training and not getattr(layer, target)._forward_pre_hooks
+    attention, _ = layer.self_attn(data, data, data, need_weights=False)
+    hidden = layer.norm1(data + attention)
+    expected = layer.norm2(hidden + layer.linear2(layer.activation(layer.linear1(hidden))))
+    torch.testing.assert_close(compressed(data), model[1](expected))
+
+
+@pytest.mark.parametrize("source", ["auto_decomposed", "previous_workflow"])
+@torch.no_grad()
+def test_afm_recompresses_factors_against_centered_output_pca(source):
+    from fedcore.models.network_impl.decomposed_layers import DecomposedLinear
+
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(23)
+        layer = nn.Linear(4, 3, dtype=torch.float64)
+        data = torch.randn(9, 4, dtype=torch.float64) + 2
+        if source == "auto_decomposed":
+            model = nn.Sequential(DecomposedLinear(
+                layer, decomposing_mode=True, compose_mode="two_layers")).eval()
+        else:
+            model = _afm(nn.Sequential(layer).eval(), data, "0")
+    assert model[0].weight is None
+    dense_output = model(data)
+    mean = dense_output.mean(0)
+    direction = torch.linalg.svd(dense_output - mean, full_matrices=False).Vh[:1]
+    expected = mean + (dense_output - mean) @ direction.T @ direction
+    compressed = _afm(model, data, "0")
+    torch.testing.assert_close(compressed(data), expected)
+    assert model[0].weight is None and torch.equal(model(data), dense_output)
+
+
+def test_search_reports_expiration_before_first_evaluation(monkeypatch):
+    from types import SimpleNamespace
+    from fedcore.algorithm.low_rank import grammar_search
+
+    ticks = iter((0., 2.))
+    monkeypatch.setattr(grammar_search, "time", SimpleNamespace(perf_counter=lambda: next(ticks, 2.)))
+    result = run_grammar_search(space_fixture(), GrammarSearchConfig(max_seconds=1.),
+        lambda workflow: pytest.fail("Expired search attempted evaluation"), fitness_context="clock")
+    assert result["stop_reason"] == "time_budget"
+    assert result["charged_evaluations"] == 0
+    assert result["finite_archive"] == result["best_genotypes"] == []
+    assert result["status"] == "no_valid_fitness"
+
+
+def test_search_config_checks_numpy_seed_range():
+    GrammarSearchConfig(seed=2**32 - 1)
+    with pytest.raises(ValueError, match="seed"):
+        GrammarSearchConfig(seed=2**32)
+
+
+def test_search_config_checks_timedelta_range():
+    last_second = 10**9 * 86400 - 1
+    GrammarSearchConfig(max_seconds=last_second)
+    with pytest.raises(ValueError, match="max_seconds"):
+        GrammarSearchConfig(max_seconds=last_second + 1)

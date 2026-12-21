@@ -88,4 +88,4 @@
 Протокол: `81e30bb6853080e2b6fedf966fc19f44cf717a8192988df5c3db552a3dd12010`.
 Wheel: `26fcf56c64c8b68dd6aa00879b16dc926193ed7f4159a01fc3b8e42e069fb913`.
 
-[Автономный HTML](a100-pilot-1-report.html) · [исходный итог надзора](results/a100-pilot-1-2026-10-22/raw/pilot-1-supervision.json) · [пересчёт](results/a100-pilot-1-2026-10-22/analysis/analysis.json).
+[Автономный HTML](https://github.com/v1docq/FedCore/blob/8cfa54d2abdc1e56fc3dbbd457a06588fe4d6e52/docs/svd_compression/a100-pilot-1-report.html) · [исходный итог надзора](https://github.com/v1docq/FedCore/blob/8cfa54d2abdc1e56fc3dbbd457a06588fe4d6e52/docs/svd_compression/results/a100-pilot-1-2026-10-22/raw/pilot-1-supervision.json) · [пересчёт](https://github.com/v1docq/FedCore/blob/8cfa54d2abdc1e56fc3dbbd457a06588fe4d6e52/docs/svd_compression/results/a100-pilot-1-2026-10-22/analysis/analysis.json).

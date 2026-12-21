@@ -264,7 +264,7 @@ def _solve_group(work, group, observed, options):
             if consumer.bias is not None:
                 consumer.bias.requires_grad_(layer.bias.requires_grad)
             replacements[path] = consumer
-        consumers[0].right.requires_grad_(any(layer.weight.requires_grad for layer in layers))
+        consumers[0].right.requires_grad_(layers[0].weight.requires_grad)
         if any(consumer.right is not consumers[0].right for consumer in consumers):
             fail("InvalidSharedBasis", request.key, "Every consumer must physically own the same right Parameter")
     else:
@@ -292,14 +292,32 @@ def _solve_group(work, group, observed, options):
     return replacements, details
 
 
-def _scratch(group):
+def _scratch(group, rows=()):
     shapes = [step.operator.shape for step in group.transform.steps]
     # Basis sharing solves one vertically stacked matrix, not independent SVDs.
     if type(group.request.method_spec) is BasisSharing:
         m, n = sum(shape[0] for shape in shapes), shapes[0][1]
     else:
         m, n = max(shapes, key=lambda shape: shape[0] * shape[1])
-    return 8 * (16 * n * n + 16 * m * n + 8 * m * m)
+    fixed = 8 * (16 * n * n + 16 * m * n + 8 * m * m)
+    if not rows:
+        return fixed
+
+    # Sequential profiles collect exactly one matrix, flattening all leading
+    # axes. The number of rows can differ from the calibration batch count.
+    inputs, = rows
+    count = inputs.shape[0]
+    live = inputs.numel() * inputs.element_size()
+    if inputs.dtype != torch.float64:
+        live += 8 * inputs.numel()
+    if type(group.request.method_spec) is DRONE:
+        # Thin Vh of X, observed residual and its square.
+        columns = min(count, n) + 2 * m
+    else:
+        # SVD-LLM v1 design, thin U and inverse product, plus target,
+        # prediction and residual (or residual and its square).
+        columns = 3 * group.request.rank + 3 * m
+    return fixed + live + 8 * count * columns
 
 
 def _budget(model, options):
@@ -387,8 +405,7 @@ def execute_grouped_workflow(model, calibration, workflow, *, store):
                     trace.append({**common, "stage": "observe", "forwards": observed.forwards,
                         "statistic_keys": [ref.key_digest for ref in group_refs], "statistic_cache_hits": list(observed.hits),
                         "rows_cached": False})
-                    observation_bytes = sum(value.numel() * value.element_size() for value in observed.rows)
-                    _guard(options, live_pending_bytes + observation_bytes + _scratch(group))
+                    _guard(options, live_pending_bytes + _scratch(group, observed.rows))
                     replacements, details = _solve_group(work, group, observed, options)
                     trace.append({**common, "stage": "solve", "method": method_name(group.request.method_spec)})
                     del observed

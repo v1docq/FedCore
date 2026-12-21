@@ -1,6 +1,7 @@
 """v2 boundaries: grouping, independent windows, streamed checks and packing."""
 from dataclasses import replace
 import json
+from pathlib import Path
 
 import pytest
 import torch
@@ -14,6 +15,56 @@ from fedcore.algorithm.pruning.sparse.specs import LoSparseSpec
 from fedcore.experiments.protocol import TensorSplit, tensor_hash
 from fedcore.experiments.runner import train_model
 from fedcore.experiments import sparse_pretrained_v2 as v2
+
+
+def test_timing_worker_rejects_swapped_bundle_before_loading(tmp_path, monkeypatch):
+    series = tmp_path / v2.VERSION
+    data = series / "data"
+    data.mkdir(parents=True)
+    v2.write_json(series / "protocol.json", {"version": v2.VERSION, "code_sha256": v2.code_hashes(),
+                                            "protocol_sha256": v2.file_hash(v2.PROTOCOL)})
+    dense = series / "main/dense_seed17"
+    other = series / "main/norm_seed17"
+    for candidate in (dense, other):
+        manifest = candidate / "bundle/files.json"
+        v2.write_json(manifest, {"weights": {"sha256": v2.digest(candidate.name)}})
+        digest = v2.file_hash(manifest)
+        v2.write_json(candidate / "result.json", {"status": "succeeded", "transfer_gate": True,
+                                                 "reload": {"bundle_manifest_sha256": digest}})
+    (dense / "bundle").rename(series / "temporary")
+    (other / "bundle").rename(dense / "bundle")
+    (series / "temporary").rename(other / "bundle")
+    monkeypatch.setattr(v2.v1, "load_bundle", lambda *a, **kw: pytest.fail("Loaded a different model"))
+    with pytest.raises(ValueError, match="manifest"):
+        v2.timing_worker(dense / "bundle", data, series / "timing/dense_seed17")
+
+
+@pytest.mark.parametrize("mismatch", ["dense", "norm", None])
+def test_final_speed_ratios_require_matching_reload_and_timing_manifests(tmp_path, monkeypatch, mismatch):
+    output = tmp_path / v2.VERSION
+    v2.write_json(output / "series_budget.json", {"started_unix": v2.time.time()})
+    monkeypatch.setattr(v2, "freeze_run", lambda source, output: output / "data")
+    monkeypatch.setattr(v2.v1, "METHODS", ("norm",))
+
+    def worker(command, destination, started, method, seed):
+        digest = v2.digest(method)
+        if command[command.index("--stage") + 1] == "time":
+            assert Path(command[command.index("--bundle") + 1]).parent.name == f"{method}_seed{seed}"
+            return {"status": "succeeded", "timing": {"raw_ms": [2 if method == "dense" else 1]},
+                    "bundle_manifest_sha256": v2.digest("other") if method == mismatch else digest}
+        return {"method": method, "seed": seed, "status": "succeeded", "budget_match": True,
+                "transfer_gate": True, "reload": {"bundle_manifest_sha256": digest}}
+
+    monkeypatch.setattr(v2.v1, "run_bounded_case", worker)
+    reports = v2.run_study(tmp_path, output)
+    rows = {r["method"]: r for r in reports["main"]["results"]}
+    timing = json.loads((output / "timing/report.json").read_text())
+    assert {r["method"] for r in timing["results"] if r["status"] == "failed"} == ({mismatch} if mismatch else set())
+    if mismatch:
+        assert "full_speed_ratio" not in rows["norm"]
+        assert "local_acceleration_pass" not in rows["norm"]
+    else:
+        assert rows["norm"]["full_speed_ratio"] == 2
 
 
 def test_eight_real_mlm_steps_freeze_and_pack():

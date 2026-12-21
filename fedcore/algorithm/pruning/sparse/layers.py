@@ -76,7 +76,32 @@ def _state_precision(state):
     return reference.dtype, reference.device
 
 
-class PackedNMLinear(nn.Module):
+class _CheckedSparseLinear(nn.Module):
+    def load_state_dict(self, state_dict, strict=True, **kwargs):
+        if not isinstance(state_dict, Mapping):
+            raise SparseDomainError("invalid_state", "A nonempty tensor state mapping is required")
+        return super().load_state_dict(state_dict, strict=strict, **kwargs)
+
+    def validate_state(self, state=None, prefix=""):
+        selected = self.state_dict() if state is None else {
+            key[len(prefix):]: value for key, value in state.items() if key.startswith(prefix)
+        }
+        self.validate_checkpoint_state(self.representation_config(), selected)
+
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict,
+                              missing_keys, unexpected_keys, error_msgs):
+        # Parent Module.load_state_dict recurses through this hook, including
+        # the factors below this layer. Validate the entire layer before copying.
+        self.validate_state(state_dict, prefix)
+        super()._load_from_state_dict(state_dict, prefix, local_metadata, strict,
+                                      missing_keys, unexpected_keys, error_msgs)
+
+    def _check_input_width(self, x):
+        if x.ndim == 0 or x.shape[-1] != self.in_features:
+            raise SparseDomainError("invalid_shape", "Input width must equal in_features")
+
+
+class PackedNMLinear(_CheckedSparseLinear):
     """S + BA with exactly n packed slots per input-axis group of m.
 
     Zero numerical values may occupy slots; slot count describes support.
@@ -153,15 +178,8 @@ class PackedNMLinear(nn.Module):
         if set(state) != expected:
             raise SparseDomainError("invalid_state", "Unexpected tensors in compact N:M state")
 
-    def validate_state(self, state=None, prefix=""):
-        selected = self.state_dict() if state is None else {k[len(prefix):]: v for k, v in state.items() if k.startswith(prefix)}
-        self.validate_checkpoint_state(self.representation_config(), selected)
-
-    def load_state_dict(self, state_dict, strict=True, **kwargs):
-        self.validate_checkpoint_state(self.representation_config(), state_dict)
-        return super().load_state_dict(state_dict, strict=strict, **kwargs)
-
     def forward(self, x):
+        self._check_input_width(x)
         # Per-output gather bounds the temporary to batch * groups * n. A
         # broadcast over all outputs would create a large dense activation copy.
         sparse = torch.cat([F.linear(x.index_select(-1, self.indices[row].reshape(-1)),
@@ -171,7 +189,7 @@ class PackedNMLinear(nn.Module):
         return result if self.bias is None else result + self.bias
 
 
-class IndexedResidualLinear(nn.Module):
+class IndexedResidualLinear(_CheckedSparseLinear):
     """BA + scatter(S_J), retaining the full output width for every k >= 0."""
 
     def __init__(self, in_features, out_features, rank, residual_count, bias=True,
@@ -239,16 +257,10 @@ class IndexedResidualLinear(nn.Module):
         if set(state) != expected:
             raise SparseDomainError("invalid_state", "Unexpected tensors in compact indexed residual state")
 
-    def validate_state(self, state=None, prefix=""):
-        selected = self.state_dict() if state is None else {k[len(prefix):]: v for k, v in state.items() if k.startswith(prefix)}
-        self.validate_checkpoint_state(self.representation_config(), selected)
-
-    def load_state_dict(self, state_dict, strict=True, **kwargs):
-        self.validate_checkpoint_state(self.representation_config(), state_dict)
-        return super().load_state_dict(state_dict, strict=strict, **kwargs)
-
     def forward(self, x):
+        self._check_input_width(x)
         result = x.new_zeros((*x.shape[:-1], self.out_features)) if self.factors is None else self.factors(x)
-        if self.residual_count:
-            result = result.index_add(-1, self.row_indices, F.linear(x, self.residual_rows))
+        # The zero-row Linear also has the correct zero derivative with
+        # respect to the input when both rank and residual support are empty.
+        result = result.index_add(-1, self.row_indices, F.linear(x, self.residual_rows))
         return result if self.bias is None else result + self.bias

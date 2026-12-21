@@ -171,7 +171,9 @@ def _inputs(model, paths, calibration):
     try:
         with torch.no_grad():
             try:
-                model(calibration)
+                # In-place preprocessing can run before any target hook. Each
+                # pass must start from the caller's original values.
+                model(calibration.detach().clone())
             except SparseDomainError:
                 raise
             except (RuntimeError, ValueError, TypeError) as error:
@@ -191,10 +193,13 @@ def transform_sparse(model, method, spec, *, calibration=None, target_paths=None
         raise SparseDomainError('invalid_specification', 'Unknown execution options for this sparse method')
     if method == "losparse" and "train" not in options:
         raise SparseDomainError("missing_training", "LoSparse requires an explicit training callback before finalization")
+    needs_inputs = method in ("sola", "flexigpt") or (method == 'moe_i2' and spec.ranks is not None)
+    if (needs_inputs and isinstance(calibration, torch.Tensor)
+            and calibration.numel() * calibration.element_size() > spec.max_workspace_bytes):
+        raise SparseDomainError("resource_limit", "Calibration copy exceeds the workspace limit")
     original_modes = {path: layer.training for path, layer in module_paths(model).items()}
     local = deepcopy(model).eval()
     modules = module_paths(local)
-    needs_inputs = method in ("sola", "flexigpt") or (method == 'moe_i2' and spec.ranks is not None)
     captures = _inputs(local, plan.target_paths, calibration) if needs_inputs else {}
     replacements, records = {}, []
     if method == "losparse":

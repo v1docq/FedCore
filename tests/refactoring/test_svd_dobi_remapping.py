@@ -224,6 +224,32 @@ def test_strict_checkpoint_roundtrip_and_script_dynamic_batch(tail_dtype,tmp_pat
     torch.testing.assert_close(compiled(x[:5]),restored(x[:5]),rtol=0,atol=0)
 
 
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("template_arg", ["model", "model_factory"])
+def test_checkpoint_template_cannot_change_remapped_compute_dtype(tmp_path, nested, template_arg):
+    remap = RemappedLinear(1, 1, 1, bias=False, compute_dtype="float64")
+    remap.left_codes.fill_(1)
+    remap.right_codes.fill_(1)
+    model = nn.Sequential(remap) if nested else remap
+    replacement = RemappedLinear(1, 1, 1, bias=False, compute_dtype="float32")
+    replacement.load_state_dict(remap.state_dict())
+    template = nn.Sequential(replacement) if nested else replacement
+    x = torch.tensor([[16777217.]], dtype=torch.float64)
+    assert model(x).item() == 16777217.
+    assert template(x).item() == 16777216.
+
+    manager = CheckpointManager(str(tmp_path / "registry"), auto_cleanup=False)
+    payload = torch.load(io.BytesIO(manager.serialize_to_bytes(model)), weights_only=True)
+    assert torch.equal(manager.restore(payload, model=model)(x), x)
+    assert torch.equal(manager.restore(payload)(x), x)
+    assert torch.equal(manager.restore(dict(payload["state_dict"]), model=model)(x), x)
+    assert manager.restore(dict(payload["state_dict"]), model=template)(x).item() == 16777216.
+
+    options = {"model": template} if template_arg == "model" else {"model_factory": lambda: template}
+    with pytest.raises(CheckpointError, match="RemappedLinear compute dtype"):
+        manager.restore(payload, **options)
+
+
 @pytest.mark.parametrize('corruption',['dtype','negative_scale','nan_tail','bad_code','scale_overflow','missing','extra'])
 def test_checkpoint_state_corruption_rejected_without_mutating_supplied_model(corruption,tmp_path):
     layer,_ = sample()

@@ -3,6 +3,9 @@
 The only supported adapter is the exact Transformers BERT encoder FFN. Data
 planning is pure; this module owns disk/process effects and calls existing
 compression, training, checkpoint and artifact-measurement components.
+
+Timing audits require the bundle manifest SHA-256 from the independent reload.
+Older reports without it remain readable but cannot be used for new timings.
 """
 from __future__ import annotations
 
@@ -20,6 +23,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 
@@ -136,11 +140,20 @@ def mask_windows(original, mask_id, seed):
 
 
 def verify_sources(root):
+    root = root.resolve()
     entries = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+    required = {root / "model" / name for name in ("config.json", "pytorch_model.bin", "vocab.txt")}
+    required.update(root / f"data/wikitext-2-raw-v1/{split}-00000-of-00001.parquet"
+                    for split in ("train", "validation", "test"))
     for entry in entries:
-        path = Path(entry["path"])
+        path = (root / entry["path"]).resolve()
+        if path not in required:
+            raise ValueError(f"Unexpected or duplicate source path: {path}")
+        required.remove(path)
         if file_hash(path) != entry["sha256"] or path.stat().st_size != entry["bytes"]:
             raise ValueError(f"Source hash/size mismatch: {path}")
+    if required:
+        raise ValueError(f"Missing source manifest entries: {sorted(required)}")
     return entries
 
 
@@ -312,12 +325,16 @@ def save_bundle(model, destination, layers, source_root):
     files = {str(p.relative_to(destination)): {"sha256": file_hash(p), "bytes": p.stat().st_size}
              for p in destination.rglob("*") if p.is_file()}
     write_json(destination / "files.json", files)
-    return {"files": files, "file_bytes": sum(p.stat().st_size for p in destination.rglob("*") if p.is_file()),
+    return {"files": files, "manifest_sha256": file_hash(destination / "files.json"),
+            "file_bytes": sum(p.stat().st_size for p in destination.rglob("*") if p.is_file()),
             "save_seconds": time.perf_counter() - started}
 
 
-def load_bundle(destination):
-    files = json.loads((destination / "files.json").read_text(encoding="utf-8"))
+def load_bundle(destination, *, expected_manifest_sha256=None):
+    manifest = (destination / "files.json").read_bytes()
+    if expected_manifest_sha256 is not None and hashlib.sha256(manifest).hexdigest() != expected_manifest_sha256:
+        raise ValueError("Bundle manifest changed before loading")
+    files = json.loads(manifest)
     for name, description in files.items():
         if file_hash(destination / name) != description["sha256"]:
             raise ValueError("Bundle hash mismatch")
@@ -456,9 +473,11 @@ def time_full_model(model, x, repeats):
 
 
 def reload_worker(bundle, data, result_path, stage):
+    digest = file_hash(bundle / "files.json")
     started = time.perf_counter()
-    model = load_bundle(bundle)
-    result = {"load_seconds": time.perf_counter()-started, "model_tensor_bytes": tensor_state_bytes(model)}
+    model = load_bundle(bundle, expected_manifest_sha256=digest)
+    result = {"load_seconds": time.perf_counter()-started, "model_tensor_bytes": tensor_state_bytes(model),
+              "bundle_manifest_sha256": digest}
     for role in (("validation", "test") if stage == "main" else ("validation",)):
         split = load_role(data, role, 8 if stage == "pilot" else None)
         quality, scores = evaluate_mlm(model, split, True)
@@ -480,7 +499,9 @@ def candidate_worker(source, destination, data, method, seed, stage):
         write_json(destination / "progress.json", result)
     try:
         progress("source_verification")
-        verify_sources(source)
+        frozen = json.loads((data.parent / "protocol.json").read_text(encoding="utf-8"))
+        if verify_sources(source) != frozen["sources"]:
+            raise ValueError("Source manifest changed after freeze")
         model, source_evidence = load_source(source)
         layers = (1,) if stage == "pilot" else (0, 1, 2, 3)
         split = load_role(data, "validation", 8 if stage == "pilot" else None)
@@ -554,6 +575,8 @@ def candidate_worker(source, destination, data, method, seed, stage):
         if process.returncode:
             raise ValueError("Fresh-process bundle reload failed")
         reloaded = json.loads((destination / "reload.json").read_text(encoding="utf-8"))
+        if reloaded["bundle_manifest_sha256"] != result["bundle"]["manifest_sha256"]:
+            raise ValueError("Reloaded bundle manifest differs from saved bundle")
         for role in (("validation", "test") if stage == "main" else ("validation",)):
             expected = torch.load(destination / f"expected_{role}_logits.pt", weights_only=True)
             actual = torch.load(destination / f"reloaded_{role}_logits.pt", weights_only=True)
@@ -609,39 +632,60 @@ def freeze_run(source, output):
 def run_bounded_case(command, destination, series_started_unix, method, seed):
     """One process family, sampled RSS guard and a strict construction deadline."""
     destination.mkdir(parents=True, exist_ok=True)
+    path = destination / "result.json"
+    progress_path = destination / "progress.json"
+    previous = None
+    for artifact in (path, progress_path, destination / "worker.log", destination / "failed_worker_result.json"):
+        if artifact.exists():
+            if previous is None:
+                previous = Path(tempfile.mkdtemp(dir=destination.parent, prefix=destination.name + "_previous_"))
+            artifact.rename(previous / artifact.name)
     with (destination / "worker.log").open("w", encoding="utf-8") as stream:
         process = subprocess.Popen(command, stdout=stream, stderr=subprocess.STDOUT)
         candidate_started = time.monotonic()
         reason, observed_family_rss = None, []
         while process.poll() is None:
+            family = []
             try:
-                family = [psutil.Process(process.pid), *psutil.Process(process.pid).children(recursive=True)]
-                rss = sum(member.memory_info().rss for member in family)
-                observed_family_rss.append(rss)
-                if rss > 15*1024**3:
-                    reason = "Worker RSS exceeds 15 GiB"
-                if time.time()-series_started_unix > 7200:
-                    reason = "Two-hour series limit"
-                if time.monotonic()-candidate_started > 600:
-                    reason = "Candidate worker exceeds 10 minutes"
+                parent = psutil.Process(process.pid)
+                family.append(parent)
+                family.extend(parent.children(recursive=True))
             except psutil.NoSuchProcess:
-                break
+                # Enumeration may race with a departing child. Popen owns the deadline.
+                pass
+            rss = 0
+            for member in family:
+                try:
+                    rss += member.memory_info().rss
+                except psutil.NoSuchProcess:
+                    continue
+            observed_family_rss.append(rss)
+            if rss > 15*1024**3:
+                reason = "Worker RSS exceeds 15 GiB"
+            if time.time()-series_started_unix > 7200:
+                reason = "Two-hour series limit"
+            if time.monotonic()-candidate_started > 600:
+                reason = "Candidate worker exceeds 10 minutes"
             if reason:
-                for member in reversed(family):
+                for child in reversed(family[1:]):
                     try:
-                        member.kill()
+                        child.kill()
                     except psutil.NoSuchProcess:
                         pass
+                process.kill()
                 break
             time.sleep(.5)
         process.wait()
-    path = destination / "result.json"
-    if path.exists():
-        row = json.loads(path.read_text(encoding="utf-8"))
+    if reason or process.returncode or not path.exists():
+        if path.exists():
+            path.replace(destination / "failed_worker_result.json")
+        row = json.loads(progress_path.read_text(encoding="utf-8")) if progress_path.exists() else {}
+        failure = f"Worker exit {process.returncode}" if process.returncode else "Worker did not write result.json"
+        row.update(method=method, seed=seed, status="failed", reason=reason or failure)
     else:
-        progress_path = destination / "progress.json"
-        row = json.loads(progress_path.read_text(encoding="utf-8")) if progress_path.exists() else {"method": method, "seed": seed}
-        row.update(status="failed", reason=reason or f"Worker exit {process.returncode}")
+        row = json.loads(path.read_text(encoding="utf-8"))
+    if previous:
+        row["previous_attempt"] = str(previous)
     row["observed_family_rss_max_bytes"] = max(observed_family_rss, default=0)
     row["rss_kind"] = "Maximum sampled process-family RSS; not model-exclusive or allocator peak"
     write_json(path, row)
@@ -684,7 +728,9 @@ def audit_original_dense(source, output):
     dense = json.loads((output / "main/dense_seed17/result.json").read_text(encoding="utf-8"))
     if dense["status"] != "succeeded" or not dense.get("transfer_gate"):
         raise ValueError("Dense bundle was not admitted")
-    verify_sources(source)
+    frozen = json.loads((output / "protocol.json").read_text(encoding="utf-8"))
+    if verify_sources(source) != frozen["sources"]:
+        raise ValueError("Source manifest changed after freeze")
     model, evidence = load_source(source)
     result = {"method": "original_dense", "status": "succeeded", "source": evidence,
               "model_tensor_bytes": tensor_state_bytes(model), "runtime_whole_model_tensor_bytes": runtime_tensor_bytes(model),
@@ -730,15 +776,32 @@ def audit_runtime_storage(output):
         write_json(report_path, report)
 
 
+def timing_manifest(bundle):
+    """Only time the model admitted by the independent quality reload."""
+    candidate = json.loads((bundle.parent / "result.json").read_text(encoding="utf-8"))
+    digest = candidate.get("reload", {}).get("bundle_manifest_sha256")
+    if (candidate.get("status") != "succeeded" or not candidate.get("transfer_gate")
+            or not digest or digest != file_hash(bundle / "files.json")):
+        raise ValueError("Bundle manifest does not match the admitted quality reload")
+    return digest
+
+
+def check_timing_manifest(row, measured, key):
+    digest = row.get("reload", {}).get("bundle_manifest_sha256")
+    if measured["status"] == "succeeded" and (not digest or measured.get(key) != digest):
+        measured.update(status="failed", reason="Timing manifest does not match the admitted quality reload")
+
+
 def time_bundle_worker(bundle, data, destination):
     """Fresh-process timing only: never load source weights or evaluate quality."""
     destination.mkdir(parents=True, exist_ok=True)
+    digest = timing_manifest(bundle)
     started = time.perf_counter()
-    model = load_bundle(bundle)
+    model = load_bundle(bundle, expected_manifest_sha256=digest)
     load_seconds = time.perf_counter()-started
     split = load_role(data, "validation")
     result = {"status": "succeeded", "timing": time_full_model(model, split.x[:1], 10),
-              "load_seconds": load_seconds, "bundle_files_manifest_sha256": file_hash(bundle / "files.json"),
+              "load_seconds": load_seconds, "bundle_files_manifest_sha256": digest,
               "input_sha256": tensor_hash(split.x[:1]), "experiment_module_sha256": file_hash(__file__),
               "checkpoint_module_sha256": file_hash(Path(__file__).parents[1]/"tools/registry/checkpoint_manager.py"),
               "runtime_whole_model_tensor_bytes": runtime_tensor_bytes(model), "quality_evaluated": False,
@@ -753,8 +816,12 @@ def audit_timing(output):
     destination = output / "main/timing_audit"
     if destination.exists():
         raise ValueError("The one permitted corrective timing audit was already used")
-    destination.mkdir()
     rows = [row for row in report["results"] if row["status"] == "succeeded"]
+    if not any(row["method"] == "dense" for row in rows):
+        raise ValueError("Timing audit requires an admitted dense control")
+    if any(not row.get("reload", {}).get("bundle_manifest_sha256") for row in rows):
+        raise ValueError("Cannot retime historical reports without the quality reload manifest SHA-256")
+    destination.mkdir()
     np.random.default_rng(211).shuffle(rows)
     audit = {"reason": "Original compact order was shuffled but dense was measured first; all variants must be shuffled",
              "original_raw_retained_in": "main/report.json results[].reload.timing and candidate reload.json",
@@ -776,6 +843,7 @@ def audit_timing(output):
         print(f"Corrected timing {name}", flush=True)
         measured = run_bounded_case(command, case_destination, series_started, row["method"], row["seed"])
         measured.update(method=row["method"], seed=row["seed"])
+        check_timing_manifest(row, measured, "bundle_files_manifest_sha256")
         audit["timings"].append(measured)
         write_json(case_destination / "result.json", measured)
         write_json(destination / "audit.json", audit)
@@ -785,7 +853,7 @@ def audit_timing(output):
     audit["status"] = "succeeded" if len(audit["timings"]) == len(rows) and "stop_reason" not in audit else "failed"
     if audit["status"] == "succeeded":
         baseline = next(item for item in audit["timings"] if item["method"] == "dense")
-        for row in report["results"]:
+        for row in rows:
             match = next(item for item in audit["timings"] if (item["method"],item["seed"]) == (row["method"],row["seed"]))
             row["corrected_timing"] = match
             dense_times, compact_times = baseline["timing"]["raw_ms"], match["timing"]["raw_ms"]
@@ -853,7 +921,8 @@ def run_study(source, output, stage):
             break
     dense = next((row for row in report["results"] if row["method"] == "dense"), None)
     for row in report["results"]:
-        if stage == "main" and row.get("test") and dense and dense.get("test"):
+        if (stage == "main" and row["status"] == "succeeded" and row.get("test")
+                and dense and dense["status"] == "succeeded" and dense.get("test")):
             row["test_delta"] = row["test"]["mlm_nll"] - dense["test"]["mlm_nll"]
             row["quality_pass"] = row["test_delta"] <= .10
             row["paired_test_window_delta"] = [a-b for a,b in zip(row["test"]["window_nll"], dense["test"]["window_nll"])]

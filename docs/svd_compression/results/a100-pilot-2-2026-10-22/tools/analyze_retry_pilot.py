@@ -121,7 +121,9 @@ def main():
             check('data_roles_digest',digest(roles)==report['data']['roles_sha256'])
         check('split_seed',roles.get('seed')==protocol['split_seed'])
     epochs=[row for row in ledger if row.get('event')=='baseline_epoch']
-    baseline=read('baseline.json')
+    baseline=read('baseline.json',report.get('baseline'))
+    if report.get('baseline') and report['baseline']['validation'] != baseline['validation']:
+        raise ValueError('Baseline validation metrics and prediction_file must match report.json')
     if baseline:
         check('baseline_80_full_epochs',[row['epoch'] for row in epochs]==list(range(1,81)) and all(row['rows']==44000 for row in epochs))
         check('baseline_update_count',baseline['training']['updates']==80*math.ceil(44000/128))
@@ -141,7 +143,8 @@ def main():
     prediction_counts={'files':0,'rows':0}
     def predictions(record,namespace):
         relative=record.get('prediction_file')
-        if not relative: return
+        if not isinstance(relative,str) or not relative.strip():
+            raise ValueError(f'Missing prediction_file for {namespace} quality recount')
         path=(base/relative).resolve()
         check('prediction_path:'+relative,path.is_relative_to(base) and path.is_file())
         if not path.is_relative_to(base) or not path.is_file(): return
@@ -184,7 +187,9 @@ def main():
                 check('short_file_integrity:'+run+':'+key,checkpoint.get('sha256')==proof.get('sha256')
                       and checkpoint.get('file_bytes')==proof.get('bytes')==record.get('checkpoint_file_bytes'))
                 check('short_saved_reload_evidence:'+run+':'+key,checkpoint.get('gpu_reload_exact') is True and checkpoint.get('completed_within_deadline') is True)
-            predictions(record,'validation')
+            if record['status']=='succeeded' or any(record.get(field) is not None
+                                                   for field in ('top1','cross_entropy','prediction_file')):
+                predictions(record,'validation')
             attempt_rows.append({'run':run,'attempt_id':record['attempt_id'],'solution_id':key,'status':record['status'],
                 'tensor_bytes':record.get('tensor_bytes'),'cost_ratio':record.get('cost_ratio'),
                 'cross_entropy':record.get('cross_entropy'),'top1':record.get('top1'),
