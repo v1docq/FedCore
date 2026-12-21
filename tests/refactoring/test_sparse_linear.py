@@ -150,6 +150,24 @@ def test_losparse_exact_initialization_and_rng(dtype, rank, scale):
                                atol=3e-7 if dtype == torch.float32 else 1e-12)
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("rank", [1, 3])
+def test_losparse_wide_initialization_uses_thin_svd(monkeypatch, dtype, rank):
+    layer = seeded_linear(128, 3, dtype=dtype)
+    u, s, vh = torch.linalg.svd(layer.weight.detach().double(), full_matrices=False)
+    expected = (u[:, :rank] * s[:rank]) @ vh[:rank]
+    real_eye = torch.eye
+
+    def forbid_input_square(size, *args, **kwargs):
+        assert size != layer.in_features, "LoSparse must not construct an input-square identity"
+        return real_eye(size, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "eye", forbid_input_square)
+    module = prepare_losparse(layer, LoSparseSpec(rank, 1, 2))
+    installed = module.factors.left.weight.double() @ module.factors.right.weight.double()
+    torch.testing.assert_close(installed, expected, rtol=3e-6, atol=3e-8)
+
+
 def test_losparse_schedule_frequency_ties_and_real_adam_state_cleanup():
     module = prepare_losparse(seeded_linear(4, 4), LoSparseSpec(1, 0, 6, warmup_steps=1, final_step=5, delta_t=4))
     counts = [cubic_residual_count(t, 4, module.spec) for t in range(7)]
