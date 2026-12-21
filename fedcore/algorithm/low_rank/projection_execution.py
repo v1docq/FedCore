@@ -68,8 +68,13 @@ def plan_projection(model,spec,*,rank=None,rank_ratio=None,parameter_fraction=No
         if spec.updates:
             raise ProjectionProfileError("CTRAFM field recovery updates are unsupported")
         model.validate_consumers()
-        if set(dict(spec.field_ranks)) != set(model.fields):
+        field_ranks = dict(spec.field_ranks)
+        if set(field_ranks) != set(model.fields):
             raise ProjectionProfileError("Every CTR field must have one declared rank")
+        if any(type(table) is not nn.Embedding for table in model.fields.values()):
+            raise ProjectionProfileError("CTRAFM accepts an uncompressed baseline field graph")
+        if any(field_ranks[name] > min(table.weight.shape) for name, table in model.fields.items()):
+            raise ProjectionProfileError("CTR field rank must fit vocabulary and embedding dimensions")
         if any(value is not None for value in (rank,rank_ratio,parameter_fraction,ranks,target_paths)):
             raise ProjectionProfileError("CTR uses its explicit field ranks, not a Linear rank policy")
         if model.interaction_pairs and spec.interaction_policy == "refuse":
@@ -497,8 +502,6 @@ def _transform_ctr(model,spec,frequencies,plan,workspace,peak,graph_version,para
         raise TopologyError("CTRAFM requires independently owned fields and consumers")
     if any(value.device.type != "cpu" for value in (*model.parameters(),*model.buffers())):
         raise ProjectionProfileError("CTRAFM requires CPU")
-    if any(type(table) is not nn.Embedding for table in model.fields.values()):
-        raise ProjectionProfileError("CTRAFM accepts an uncompressed baseline field graph")
     if spec.weighting == "frequency":
         if not isinstance(frequencies,dict) or set(frequencies) != set(model.fields):
             raise ProjectionProfileError("Frequency CTR requires one category-frequency vector per field")
