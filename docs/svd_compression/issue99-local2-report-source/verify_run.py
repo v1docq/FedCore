@@ -13,7 +13,9 @@ import json
 import math
 from pathlib import Path
 from statistics import median
+import random
 import struct
+import subprocess
 
 SIZES = (8, 32, 128, 512, 1024)
 COUNTS = (0, 2, 4, 6)
@@ -69,6 +71,85 @@ def matrix_claims(streams):
                     order_ratio=order_ratio, median_b_seconds=baseline, eligible=eligible,
                     observed_win=bool(eligible and median(ratios) <= .9 and sum(value < 1 for value in ratios) >= 5)))
     return claims
+
+
+def audit_selections(output, selection, summaries, final_jobs, rows_by_job, charges, analysis, check):
+    """Match logical byte caps to validation picks, then to shared physical test actions."""
+    def key(row):
+        return row.get("split_seed"), row.get("job"), row.get("byte_cap")
+
+    def index(rows, code):
+        result = {key(row): row for row in rows}
+        check(len(result) == len(rows), code)
+        return result
+
+    if selection is None:
+        check(not final_jobs and not (analysis or {}).get("test_selected"), "missing_selection")
+        return
+    digest = sha(output/"selected.json")
+    frozen = index(selection["selected"], "duplicate_choice")
+    check(len(frozen) <= 171, "logical_selection_limit")
+    expected = {(summary["model_seed"], summary["job"], pick["byte_cap"]): pick["solution_id"]
+                for summary in summaries for pick in summary["independent_selections"]}
+    eligible = selection.get("eligible_jobs", [])
+    check(set(frozen) == {k for k in expected if k[1] in eligible}, "selection_coverage")
+    for k, row in frozen.items():
+        check(k in expected and expected[k] == row["solution_id"] and row.get("model_seed") == k[0],
+              "selection_disagreement", job=k[1], cap=k[2])
+
+    verified = {}
+    seen_seeds = set()
+    for directory, job, result in final_jobs:
+        seed, name = job["split_seed"], job["job"]
+        check(seed not in seen_seeds and result.get("model_seed") == result.get("split_seed") == seed
+              and job.get("model_seed") == seed and result.get("job") == name, "final_split", job=name)
+        seen_seeds.add(seed)
+        check(job.get("selections_sha256", job.get("selected_sha256")) == result.get("selections_sha256") == digest,
+              "selection_digest_before_test", job=name)
+        check(job["worker_started_at"] >= selection["frozen_at"], "test_before_selection_freeze", job=name)
+        selected = index(result.get("selected", []), "duplicate_final_choice")
+        required = {k for k, row in frozen.items() if k[0] == seed and row["solution_id"] is not None}
+        check(set(selected) == required and result.get("logical_selections") == len(selected),
+              "final_choice_coverage", job=name)
+        receipts = lines(directory/"selected-actions.jsonl")
+        actions = {row["solution_id"]: row for row in receipts}
+        events = {row["global_attempt"]: row for row in rows_by_job[name]}
+        check(set(actions) == {frozen[k]["solution_id"] for k in required}
+              and len(actions) == len(receipts) == len(events) == len(rows_by_job[name])
+              == result.get("physical_reconstructions"), "final_action_coverage", job=name)
+        for k, row in selected.items():
+            choice = frozen.get(k)
+            check(k in required and row.get("model_seed") == seed
+                  and all(row.get(field) == value for field, value in choice.items()),
+                  "final_choice", job=name, cap=k[2])
+            identity, attempt = row.get("solution_id"), row.get("global_attempt")
+            action, event, charge = actions.get(identity, {}), events.get(attempt, {}), charges.get(attempt, {})
+            check(action.get("event") == "selected_action_completed"
+                  and action.get("job") == charge.get("job") == event.get("job") == name
+                  and action.get("global_attempt") == attempt and action.get("selections_sha256") == digest
+                  and charge.get("purpose") == "full_validation"
+                  and event.get("solution_id") == charge.get("solution_id") == identity
+                  and event.get("model_seed") == seed and event.get("status") == "finite"
+                  and event.get("started_at") == action.get("started_at")
+                  and action.get("completed_at") == row.get("full_action_completed_at")
+                  and event.get("tensor_bytes") == row.get("tensor_bytes")
+                  and event.get("quality") == row.get("validation_quality")
+                  and event.get("checkpoint_sha256") == row.get("checkpoint_sha256")
+                  and action.get("test") == row.get("test") and bool(row.get("test")),
+                  "final_action_mismatch", job=name, cap=k[2], attempt=attempt)
+            verified[k] = row
+    check(set(verified) == {k for k, row in frozen.items() if row["solution_id"] is not None},
+          "missing_final_selection")
+    if analysis is not None:
+        published = index(analysis.get("test_selected", []), "duplicate_test_metric")
+        check(set(published) == set(verified), "test_metric_coverage")
+        for k, row in published.items():
+            original = verified.get(k, {})
+            measured = original.get("test", {})
+            check(all(row.get(field) == value for field, value in original.items())
+                  and all(row.get(column) == measured.get(metric) for column, metric in
+                          (("test_CE", "cross_entropy"), ("test_accuracy", "accuracy"), ("test_macro_F1", "macro_f1"))),
+                  "test_metric_mismatch", job=k[1], cap=k[2])
 
 
 def audit(output, repo=None):
@@ -155,6 +236,9 @@ def audit(output, repo=None):
     check(len({row["update"] for row in ends}) == len(ends), "duplicate_update_completion")
     all_rows, streams, summaries, jobs, rows_by_job = [], [], [], {}, {}
     charges = {row["attempt"]: row for row in mlp}
+    interrupted = {row["job"] for row in ledger.get("jobs", []) if row.get("monitoring_complete") is False}
+    schedule = {row["stream_id"]: row for row in protocol.get("matrix_schedule", [])}
+    final_jobs = []
     observed_svd = svd_completed = forward_starts = forward_ends = 0
     for directory in sorted((output/"jobs").iterdir()):
         if not directory.is_dir() or not (directory/"job.json").exists():
@@ -168,10 +252,15 @@ def audit(output, repo=None):
                   "job_source_protocol_disagreement", job=job["job"])
         result = read(directory/"result.json") if (directory/"result.json").exists() else None
         resource = read(directory/"resources.json") if (directory/"resources.json").exists() else {}
-        events = [row for row in lines(directory/"events.jsonl") if row.get("event") == "evaluation"]
+        monitored = job["job"] not in interrupted and resource.get("monitoring_complete") is not False
+        if job["kind"] == "finalize":
+            final_jobs.append((directory, job, result or {}))
+        events = [row for row in lines(directory/"events.jsonl") if row.get("event", "evaluation") == "evaluation"]
         rows_by_job[job["job"]] = events
         all_rows.extend(events)
-        catalog = {row["solution_id"]: row["genotype"] for row in read(directory/"catalog.json")} if (directory/"catalog.json").exists() else {}
+        catalog_rows = read(directory/"catalog.json") if (directory/"catalog.json").exists() else []
+        catalog = {row["solution_id"]: row["genotype"] for row in catalog_rows}
+        check(len(catalog) == len(catalog_rows), "duplicate_catalog_id", job=job["job"])
         for row in events:
             charge = charges.get(row["global_attempt"], {})
             check(charge.get("job") == job["job"] and charge.get("solution_id") == row["solution_id"], "evaluation_without_charge", job=job["job"], attempt=row["global_attempt"])
@@ -189,7 +278,8 @@ def audit(output, repo=None):
             if artifact:
                 check(Path(artifact).exists() and sha(artifact) == row["checkpoint_sha256"], "artifact_digest", path=artifact)
         if job["kind"] in ("search", "oracle"):
-            deadline = (result or {}).get("deadline", job["admission_deadline"])
+            result = result or {}
+            deadline = min(job["admission_deadline"], result.get("deadline", job["admission_deadline"]))
             finite = sorted([row for row in events if row.get("status") == "finite" and row["completed_at"] <= deadline], key=lambda row: row["completed_at"])
             picks = []
             for cap in CAPS:
@@ -200,23 +290,32 @@ def audit(output, repo=None):
             check(charged >= len(events), "completed_without_started_attempt", job=job["job"])
             on_time = sum(row["completed_at"] <= deadline for row in events)
             catalog_size = 15 if job.get("mode") == "R" else 440
-            exhausted = len({row["solution_id"] for row in events if row["completed_at"] <= deadline}) == catalog_size
-            valid_resource = resource.get("status") == "succeeded" and not (result or {}).get("partial")
-            main_complete = bool(valid_resource and ((on_time >= min(24, catalog_size) or exhausted)
-                if job.get("budget") == "attempts" else (deadline >= job["worker_started_at"] + 30 - 1e-6 or exhausted)))
+            observed_ids = Counter(row["solution_id"] for row in events if row["completed_at"] <= deadline)
+            exhausted = len(catalog_rows) == len(catalog) == catalog_size and observed_ids == Counter(catalog.keys())
+            valid_resource = (monitored and resource.get("status") == "succeeded" and resource.get("stop") is None
+                              and result.get("status") == "succeeded" and not result.get("partial")
+                              and charged == len(events))
+            reached = False
+            if job.get("budget") == "attempts":
+                reached = on_time == 24 and catalog_size >= 24
+            elif job.get("budget") == "time":
+                timing = resource.get("resources", {})
+                elapsed = timing.get("elapsed_seconds", 0)
+                end = min(deadline, timing.get("completed_at", deadline),
+                          (result.get("search") or {}).get("ended_at", deadline))
+                reached = (on_time > 0 and result.get("stop_reason") == "time_budget"
+                           and min(elapsed, end-job["worker_started_at"]) >= 30-1e-6)
+            main_complete = valid_resource and (exhausted or reached)
             summaries.append(dict(job=job["job"], kind=job["kind"], model_seed=job["split_seed"],
                 mode=job.get("mode"), budget=job.get("budget"), search_seed=job.get("search_seed"),
                 charged_attempts=charged, on_time=on_time, main_complete=main_complete,
                 completed_rows=len(events), incomplete_attempts=charged-len(events),
                 on_time_finite=len(finite), late_finite=sum(row.get("status") == "finite" and row["completed_at"] > deadline for row in events),
                 normalized_hypervolume=independent_hv([(row["quality"], row["cost"]) for row in finite]),
-                full_oracle=bool(job["kind"] == "oracle" and resource.get("status") == "succeeded"
-                    and (result or {}).get("status") == "succeeded" and not (result or {}).get("partial")
-                    and (result or {}).get("complete_catalog") is True
-                    and len(events) == len(finite) == 440
-                    and len({row["solution_id"] for row in finite}) == 440),
+                full_oracle=bool(job["kind"] == "oracle" and valid_resource and exhausted
+                    and result.get("complete_catalog") is True and len(events) == len(finite) == 440),
                 independent_selections=picks))
-        monitored = (resource.get("status") in ("succeeded", "partial")
+        monitored = (monitored and resource.get("status") in ("succeeded", "partial")
             and resource.get("resources", {}).get("peak_tree_rss_bytes") is not None
             and resource.get("stop") in (None, "hard_deadline", "request_hard_deadline"))
         streams.extend(dict(row, job=job["job"], resource_status=resource.get("status", "missing"),
@@ -229,6 +328,17 @@ def audit(output, repo=None):
         for stream in lines(directory/"matrix-streams.jsonl"):
             child_rows = [row for row in matrix_events if row.get("stream_id") == stream["stream_id"]]
             check(len(child_rows) == stream["request_count"] == 8, "matrix_stream_count", stream=stream["stream_id"])
+            expected = schedule.get(stream["stream_id"])
+            check(expected is not None and all(stream.get(k) == v for k, v in expected.items()),
+                  "matrix_stream_schedule", stream=stream["stream_id"])
+            if expected:
+                order = list(range(8))
+                random.Random(expected["tape_seed"]).shuffle(order)
+                tape = [(i, identity, "LL" if identity < expected["invalid_count"] else "LD")
+                        for i, identity in enumerate(order)]
+                actual = [(row.get("request_index"), row.get("tape_id"), row.get("word")) for row in child_rows]
+                check(actual == tape and all(row.get(k) == v for row in child_rows for k, v in expected.items()),
+                      "matrix_tape_order", stream=stream["stream_id"])
             check(math.isclose(sum(row["call_seconds"] for row in child_rows), stream["primary_seconds"], rel_tol=1e-13, abs_tol=1e-13), "matrix_primary_timer", stream=stream["stream_id"])
         telemetry = directory/"svd-telemetry.bin"
         if telemetry.exists():
@@ -251,41 +361,45 @@ def audit(output, repo=None):
         if not source_dir.is_dir() or not (source_dir/"roles.json").exists():
             continue
         passport = read(source_dir/"roles.json")
+        check(str(passport.get("split_seed")) == source_dir.name, "source_split", source=source_dir.name)
         identifiers = []
         for role, size in (("train", 1078), ("validation", 269), ("calibration", 180), ("test", 270)):
             record = passport["roles"][role]
             ids = record["manifest"]["ids"]
             identifiers.extend(ids)
             check(len(ids) == size and sum(record["class_counts"].values()) == size, "role_size", source=source_dir.name, role=role)
-            check(sha(source_dir/record["file"]) == record["file_sha256"], "role_file_digest", source=source_dir.name, role=role)
+            check((source_dir/record["file"]).is_file() and sha(source_dir/record["file"]) == record["file_sha256"], "role_file_digest", source=source_dir.name, role=role)
         check(len(identifiers) == len(set(identifiers)) == 1797 and set(identifiers) == {f"sklearn-digits:{i}" for i in range(1797)}, "role_disjoint_cover", source=source_dir.name)
+        check(set(passport["historical_manifests"]) == {"41", "42", "43"}, "historical_manifest_set", source=source_dir.name)
         for old_seed, historical in passport["historical_manifests"].items():
-            check(sha(historical["path"]) == historical["sha256"], "historical_manifest_digest", seed=old_seed)
-            old = read(historical["path"])["data"]["roles"]
+            # New receipts name the Git object. Legacy receipts contain an
+            # absolute path on the original machine, with the same byte hash.
+            record = ("8cfa54d2abdc1e56fc3dbbd457a06588fe4d6e52:docs/svd_compression/"
+                      f"results/local-2026-10-13/runs/cnn-seed-{old_seed}.json")
+            try:
+                raw = subprocess.check_output(["git", "cat-file", "blob", record],
+                                              cwd=repo or Path(__file__).resolve().parents[3],
+                                              stderr=subprocess.PIPE, timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                check(False, "historical_manifest_unavailable", seed=old_seed, record=record)
+                continue
+            if hashlib.sha256(raw).hexdigest() != historical["sha256"]:
+                check(False, "historical_manifest_digest", seed=old_seed)
+                continue
+            old = json.loads(raw)["data"]["roles"]
             for role, record in passport["roles"].items():
                 for other, old_record in old.items():
                     expected = len(set(record["manifest"]["ids"]) & set(old_record["ids"]))
                     check(passport["historical_intersections"][old_seed][role][other] == expected, "historical_intersection", source=source_dir.name, role=role, other=other)
         manifest = read(source_dir/"manifest.json") if (source_dir/"manifest.json").exists() else None
         if manifest:
-            check(sha(source_dir/"baseline.pt") == manifest["checkpoint_sha256"], "baseline_checkpoint_digest", source=source_dir.name)
+            check(manifest.get("seed") == manifest.get("split_seed") == passport.get("split_seed"),
+                  "training_split", source=source_dir.name)
+            check((source_dir/"baseline.pt").is_file() and sha(source_dir/"baseline.pt") == manifest["checkpoint_sha256"], "baseline_checkpoint_digest", source=source_dir.name)
             check(manifest["training"]["training_steps"] == 680 and len(manifest["training"]["train_loss"]) == 680, "training_steps", source=source_dir.name)
         source_report.append(dict(split_seed=passport["split_seed"], initial_state_sha256=passport["initial_state_sha256"], trained=manifest is not None))
     check(len({row["initial_state_sha256"] for row in source_report}) <= 1, "nonshared_initialization")
     selection = read(output/"selected.json") if (output/"selected.json").exists() else None
-    if selection:
-        check(len(selection["selected"]) <= 171, "logical_selection_limit")
-        expected = {row["job"]: row for row in summaries}
-        for row in selection["selected"]:
-            picks = expected[row["job"]]["independent_selections"]
-            chosen = next(item for item in picks if item["byte_cap"] == row["byte_cap"])
-            check(chosen["solution_id"] == row["solution_id"], "selection_disagreement", job=row["job"], cap=row["byte_cap"])
-        for directory in (output/"jobs").iterdir():
-            if (directory/"job.json").exists():
-                job = read(directory/"job.json")
-                if job["kind"] == "finalize":
-                    check(job.get("selections_sha256", job.get("selected_sha256")) == sha(output/"selected.json"), "selection_digest_before_test", job=job["job"])
-                    check(job["worker_started_at"] >= selection["frozen_at"], "test_before_selection_freeze", job=job["job"])
     claims = matrix_claims(streams)
     for claim in claims:
         observed = [stream for stream in streams if stream["n"] == claim["n"]]
@@ -295,6 +409,7 @@ def audit(output, repo=None):
         claim["eligible"] = claim["eligible"] and monitored
         claim["observed_win"] = claim["observed_win"] and monitored
     analysis = read(output/"analysis.json") if (output/"analysis.json").exists() else None
+    audit_selections(output, selection, summaries, final_jobs, rows_by_job, charges, analysis, check)
     analysis_checked = analysis is not None
     if analysis is not None:
         def close(actual, expected):

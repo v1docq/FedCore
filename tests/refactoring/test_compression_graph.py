@@ -15,7 +15,7 @@ from fedcore.algorithm.low_rank.compression_graph import (
     ArtifactKind, CalibrationRef, ModelVersion, Recipe, RuntimeOptions,
     SourceMode, Stage, compile_fixed_graph, graph_fingerprint, validate_fixed_graph,
 )
-from fedcore.algorithm.low_rank.execution import transform_weighted
+from fedcore.algorithm.low_rank.execution import WeightedProfileError, transform_weighted
 from fedcore.algorithm.low_rank.graph_execution import (
     CompressionGraphError, execute_fixed_graph, prepare_fixed_graph,
 )
@@ -49,6 +49,12 @@ def _seal(graph):
 
 def _forbid(*args, **kwargs):
     pytest.fail("An invalid/preparation-only graph reached a runtime effect")
+
+
+@pytest.mark.parametrize("field", ["ridge", "rcond"])
+def test_fixed_weighted_graph_rejects_metric_values_outside_float_range(field):
+    with pytest.raises(WeightedProfileError, match="InvalidTransform"):
+        prepare_fixed_graph(_model(), _input(), rank=1, policy=MetricPolicy(**{field: 10**1000}))
 
 
 @pytest.mark.parametrize("recipe", ["weighted_svd", "asvd"])

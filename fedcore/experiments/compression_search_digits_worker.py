@@ -78,11 +78,11 @@ def _prepare(job):
     historical = {}
     for seed in (41, 42, 43):
         check_deadline(job)
-        record, digest, old_data = _historical_cnn(job["repo"], seed)
+        record, archive_digest, old_data = _historical_cnn(job["repo"], seed)
         if (old_data["metadata"]["data_sha256"] != metadata["raw_features_sha256"]
-                or old_data["metadata"]["target_sha256"] != digest(y)):
+                or old_data["metadata"]["target_sha256"] != metadata["transformed_labels_sha256"]):
             raise PackageFatal("Historical DigitsCNN and current raw source disagree")
-        historical[seed] = {"path": record, "sha256": digest, "roles": old_data["roles"]}
+        historical[seed] = {"path": record, "sha256": archive_digest, "roles": old_data["roles"]}
     initial = fresh_model(job)
     identity = model_identity(initial)
     passports = []

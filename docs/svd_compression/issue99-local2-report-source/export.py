@@ -46,18 +46,22 @@ def build_analysis(run):
     run = Path(run)
     protocol, ledger = load(run/"protocol.json"), load(run/"resource-ledger.json")
     charges = Counter(row["job"] for row in lines(run/"mlp-attempts.jsonl") if row.get("purpose") == "full_validation")
+    interrupted = {row["job"] for row in ledger["jobs"] if row.get("monitoring_complete") is False}
     search, curves, oracles, frontiers, finalized, jobs, matrix_streams = [], [], [], [], [], [], []
     evaluations_by_job = {}
     for path in sorted((run/"jobs").glob("*/job.json")):
         job = load(path)
         result = load(path.parent/"result.json", {})
         resource = load(path.parent/"resources.json", {})
+        if resource.get("monitoring_complete") is False:
+            interrupted.add(job["job"])
+        monitored = job["job"] not in interrupted
         jobs.append(dict(job=job["job"],kind=job["kind"],status=resource.get("status", "missing"),
             elapsed_seconds=resource.get("resources",{}).get("elapsed_seconds"),
             peak_rss_bytes=resource.get("resources",{}).get("peak_tree_rss_bytes"),
             stop=resource.get("stop"),error=resource.get("error")))
         if job["kind"] == "matrix":
-            monitored = (resource.get("status") in ("succeeded", "partial")
+            monitored = (monitored and resource.get("status") in ("succeeded", "partial")
                 and resource.get("resources", {}).get("peak_tree_rss_bytes") is not None
                 and resource.get("stop") in (None, "hard_deadline", "request_hard_deadline"))
             matrix_streams.extend(dict(row, job=job["job"], resource_status=resource.get("status", "missing"),
@@ -67,7 +71,7 @@ def build_analysis(run):
         if job["kind"] not in ("search", "oracle"):
             continue
         # Event files survive a hard stop even if result.json was never written.
-        all_rows = lines(path.parent/"events.jsonl")
+        all_rows = [row for row in lines(path.parent/"events.jsonl") if row.get("event", "evaluation") == "evaluation"]
         all_rows.sort(key=lambda row: (row["completed_at"],row["global_attempt"]))
         deadline = min(job["admission_deadline"], result.get("deadline",job["admission_deadline"]))
         rows = [row for row in all_rows if row["completed_at"] <= deadline]
@@ -80,24 +84,34 @@ def build_analysis(run):
             frontiers.append(dict(common, solution_id=row["solution_id"],CE=row["metrics"]["cross_entropy"],
                 accuracy=row["metrics"]["accuracy"],tensor_bytes=row["tensor_bytes"],KiB=row["tensor_bytes"]/1024,
                 quality_accepted=row["quality_accepted"]))
+        catalog_size = 15 if job.get("mode") == "R" else 440
+        catalog = load(path.parent/"catalog.json", [])
+        identities = {item["solution_id"] for item in catalog}
+        exhausted = (len(catalog) == len(identities) == len(rows) == catalog_size
+                     and {row["solution_id"] for row in rows} == identities)
+        resource_ok = (monitored and resource.get("status") == result.get("status") == "succeeded"
+                       and not result.get("partial") and resource.get("stop") is None)
         if job["kind"] == "oracle":
-            complete = (resource.get("status") == "succeeded" and result.get("status") == "succeeded"
-                and result.get("complete_catalog") is True and len(finite) == 440
-                and len({row["solution_id"] for row in finite}) == 440)
+            complete = (resource_ok and exhausted and result.get("complete_catalog") is True
+                        and len(all_rows) == len(finite) == charges[job["job"]] == 440)
             oracles.append(dict(common,attempts=charges[job["job"]],completed_attempts=len(all_rows),
                 incomplete_attempts=charges[job["job"]]-len(all_rows),on_time=len(rows),finite=len(finite),complete=complete,
                 normalized_hypervolume=hv(rows) if complete else None,
                 accepted_normalized_hypervolume=hv(rows,True) if complete else None,
                 partial_archive_hypervolume=hv(rows),accepted=len(accepted)))
             continue
-        catalog_size = 15 if job["mode"] == "R" else 440
-        exhausted = len({row["solution_id"] for row in rows}) == catalog_size
-        resource_ok = resource.get("status") == "succeeded" and not result.get("partial")
         if job["budget"] == "attempts":
-            main_complete = resource_ok and (len(rows) >= min(24,catalog_size) or exhausted)
+            reached = len(rows) == 24 and catalog_size >= 24
         else:
-            full_window = job["admission_deadline"] >= job["worker_started_at"]+30-1e-6
-            main_complete = resource_ok and (full_window or exhausted)
+            # Process teardown is outside the search window. Respect an earlier
+            # optimizer end even when the parent observed a longer process.
+            end = job["worker_started_at"] + 30 - 1e-6
+            timing = resource.get("resources", {})
+            optimizer_end = (result.get("search") or {}).get("ended_at", end)
+            reached = (deadline >= end and timing.get("elapsed_seconds", 0) >= 30 - 1e-6
+                       and timing.get("completed_at", end) >= end and optimizer_end >= end
+                       and result.get("stop_reason") == "time_budget" and bool(rows))
+        main_complete = resource_ok and charges[job["job"]] == len(all_rows) and (exhausted or reached)
         trace = lines(path.parent/"search-trace.jsonl")
         summary = result.get("search") or {}
         created = summary.get("created_proposals")
@@ -196,8 +210,7 @@ def build_analysis(run):
             observed_svd_starts=sum((row.get("svd_telemetry") or {}).get("started",0) for row in ledger["jobs"]),
             observed_svd_completions=sum((row.get("svd_telemetry") or {}).get("completed",0) for row in ledger["jobs"]),
             max_tree_rss_bytes=max(measured_peaks, default=None),
-            resource_monitoring_incomplete_jobs=[row["job"] for row in ledger["jobs"]
-                if row.get("monitoring_complete") is False]),
+            resource_monitoring_incomplete_jobs=sorted(interrupted)),
         baselines=baselines,search_runs=search,search_summary=summaries,curves=curves,oracles=oracles,
         paired=pairs,common_bytes=common_bytes,frontiers=frontiers,test_selected=selected,
         matrix_summary=matrix_summary,matrix_streams=matrix_streams,
