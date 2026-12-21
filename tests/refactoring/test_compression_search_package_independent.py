@@ -643,3 +643,29 @@ def test_actual_evaluation_context_covers_source_data_roles_code_and_environment
     else:
         protocol_path.write_text(json.dumps({"environment": {"torch": "pinned-B"}}), encoding="utf-8")
     assert package._source_evaluator(job, TUNED_CATALOG)[2].context_sha256 != original
+
+
+@pytest.mark.parametrize("contract,prepared,executed", [
+    (False, False, True), (True, True, False), (False, True, True), (True, False, True),
+])
+def test_admissibility_logs_first_disagreement_and_stops(tmp_path, monkeypatch, contract, prepared, executed):
+    from fedcore.algorithm.low_rank import compression_composition as production
+    from fedcore.experiments import compression_composition_reference as reference
+    from fedcore.experiments.compression_search_evaluation import PackageFatal
+    from fedcore.experiments.compression_search_package import composition_job
+
+    monkeypatch.setattr(reference, "inspect_contract", lambda *_: SimpleNamespace(accepted=contract))
+    monkeypatch.setattr(production, "prepare_composition", lambda *_: object() if prepared else ValidationFailure(()))
+    calls = []
+
+    def execute(model, request):
+        calls.append(request)
+        return SimpleNamespace(accepted=True, rejection=None) if executed else execute_reference(model, _request("LP"))
+
+    monkeypatch.setattr(reference, "execute_reference", execute)
+    with pytest.raises(PackageFatal, match="structural_admissibility_disagreement"):
+        composition_job({"directory": tmp_path, "kind": "admissibility", "compute_admission_deadline": float("inf")})
+    assert len(calls) == 1
+    row = json.loads((tmp_path / "composition-events.jsonl").read_text(encoding="utf-8"))
+    assert (row["contract_accepted"], row["production_accepted"], row["execution_accepted"]) == (
+        contract, prepared, executed)

@@ -1,4 +1,5 @@
 """Independent score, storage and finite-allocation witnesses for G2b."""
+from collections import OrderedDict
 from dataclasses import asdict, fields, is_dataclass, replace
 from fractions import Fraction
 from itertools import product
@@ -146,18 +147,27 @@ def test_owned_clone_preserves_views_object_aliases_and_buffer_grad_flags():
     assert source.weight[0, 0].item() == 5
 
 
-@pytest.mark.parametrize("container", ["nested_value", "dict_key"])
+@pytest.mark.parametrize("container", ["nested_value", "dict_key", "ordered_dict"])
 def test_python_container_alias_is_preserved_or_explicitly_outside_copy_capability(container):
     model = nn.Sequential(nn.Linear(2, 2, bias=False, dtype=torch.float64))
-    model.weight_links = ({"nested": [model[0].weight]} if container == "nested_value"
-                          else {model[0].weight: "tensor-key"})
+    if container == "ordered_dict":
+        model.weight_links = OrderedDict(w=model[0].weight)
+    elif container == "nested_value":
+        model.weight_links = {"nested": [model[0].weight]}
+    else:
+        model.weight_links = {model[0].weight: "tensor-key"}
     try:
         work = clone_preserving_storages(model, max_peak_bytes=PEAK)
     except CandidateStorageError as error:
         assert _codes(error) & {"UnsupportedStorage", "UnsupportedTensorReference"}
     else:
         # A copied hidden Parameter must not diverge from the registered slot.
-        linked = work.weight_links["nested"][0] if container == "nested_value" else next(iter(work.weight_links))
+        if container == "ordered_dict":
+            linked = work.weight_links["w"]
+        elif container == "nested_value":
+            linked = work.weight_links["nested"][0]
+        else:
+            linked = next(iter(work.weight_links))
         assert linked is work[0].weight
         with torch.no_grad():
             work[0].weight.add_(1)
@@ -201,10 +211,35 @@ def test_element_budget_refuses_ambiguous_backing_but_bytes_remain_exact(mixed):
     assert "AmbiguousElementCost" in _codes(caught.value)
 
 
+def test_owned_clone_never_materializes_individual_parameter_views(monkeypatch):
+    model = nn.Module()
+    backing = torch.arange(8, dtype=torch.float64)
+    for i in range(6):
+        model.register_parameter(f"weight{i}", nn.Parameter(backing.view(2, 4)))
+    model.broadcast = nn.Parameter(backing[:1].expand(512, 16), requires_grad=False)
+    model.tied = model.weight0
+    model.register_buffer("window", backing[1:4], persistent=False)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("A per-tensor deepcopy would materialize every parameter view")
+
+    monkeypatch.setattr(nn.Parameter, "__deepcopy__", forbidden)
+    monkeypatch.setattr(torch.Tensor, "__deepcopy__", forbidden)
+    copied = clone_preserving_storages(model, max_peak_bytes=PEAK)
+    assert capture_inventory(copied) == capture_inventory(model)
+    assert copied.tied is copied.weight0 and copied.weight1 is not copied.weight0
+    assert copied.broadcast.stride() == (0, 0) and not copied.broadcast.requires_grad
+    with torch.no_grad():
+        copied.weight1[0, 0] = 17
+    assert copied.broadcast[-1, -1].item() == copied.weight0[0, 0].item() == 17
+    assert backing[0].item() == 0
+
+
 def test_storage_copy_preflight_refuses_before_python_or_tensor_copy(monkeypatch):
     import fedcore.algorithm.low_rank.candidate_storage as storage_module
     model = _Views()
     monkeypatch.setattr(storage_module, "deepcopy", lambda *_args, **_kwargs: pytest.fail("deepcopy before admission"))
+    monkeypatch.setattr(torch.Tensor, "clone", lambda *_args, **_kwargs: pytest.fail("clone before admission"))
     with pytest.raises(CandidateStorageError) as caught:
         clone_preserving_storages(model, max_peak_bytes=1)
     assert "ResourceLimitExceeded" in _codes(caught.value)
@@ -219,6 +254,20 @@ def test_lazy_tensor_views_have_an_explicit_storage_capability_refusal(lazy):
     with pytest.raises(CandidateStorageError) as caught:
         clone_preserving_storages(model, max_peak_bytes=PEAK)
     assert "UnsupportedStorage" in _codes(caught.value)
+
+
+def test_staged_storage_refusal_is_a_graph_error_and_publishes_nothing():
+    model = nn.Sequential(nn.Linear(2, 2, bias=False, dtype=torch.float64))
+    model.weight_links = [model[0].weight]
+    data = torch.eye(2, dtype=torch.float64)
+    store = StatisticsStore(1024)
+    graph = prepare_fixed_graph(model, data, recipe="weighted_svd", rank=1,
+        target_paths=("0",), graph_version="hidden-reference", executor="staged_fixed_recipe_v1")
+    with pytest.raises(CompressionGraphError) as caught:
+        execute_fixed_graph(model, data, graph, store=store)
+    assert _codes(caught.value) == {"UnsupportedTensorReference"}
+    assert store.used_bytes == 0 and store.refs == ()
+    assert model.weight_links[0] is model[0].weight
 
 
 class _NonpersistentEffect(nn.Sequential):
