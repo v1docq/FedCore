@@ -697,7 +697,12 @@ def _build_model(description, seen, path, state=None):
                 model = FactorizedLinear(config['in_features'], config['out_features'],
                     config['rank'], config['bias'], dtype=dtype)
                 seen[path] = model
-                model.left, model.right = child('left').to(dtype=dtype), child('right').to(dtype=dtype)
+                model.left, model.right = child('left'), child('right')
+                # Dense child descriptions do not carry a dtype. Structured
+                # children already declare their own component precisions.
+                for factor in (model.left, model.right):
+                    if type(factor) is nn.Linear:
+                        factor.to(dtype=dtype)
             elif kind == 'SharedBasisLinear':
                 model = SharedBasisLinear(config['in_features'], config['out_features'],
                     config['rank'], config['bias'], dtype=dtype)
