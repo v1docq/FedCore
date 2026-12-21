@@ -70,6 +70,10 @@ class Audit:
     def warn(self, detail):
         self.warnings.append(detail)
 
+    def report(self, run):
+        return {"status": "passed" if not self.failures else "failed", "run": str(run), "verifier_sha256": sha(__file__),
+            "checks": dict(self.counts), "failures": self.failures, "limitations": self.warnings, "facts": self.facts}
+
 
 def gene(path, recipe, rank, alpha=None):
     choice = {"rank": rank, "representation": "two_layers", "centering": "none", "bias_policy": "preserve"}
@@ -190,10 +194,96 @@ def expected_searches():
         for seed in SEEDS for mode in {11: "RTE", 22: "TER", 33: "ERT"}[seed]]
 
 
+def check_evaluation_charges(audit, name, job, rows, attempts):
+    protocol = job["protocol_sha256"]
+    # A resumed search can have superseded charges under the same logical job name.
+    charges = [row for row in attempts if row["job"] == name and row["purpose"] == "full_validation"
+               and row["protocol_sha256"] == protocol]
+    charged = Counter((row["attempt"], row.get("solution_id")) for row in charges)
+    evaluated = Counter((row.get("global_attempt"), row.get("solution_id")) for row in rows)
+    bound = all(row.get("job") == name and row.get("solution_id")
+                and row.get("protocol_sha256", protocol) == protocol for row in rows)
+    unique = len({row.get("global_attempt") for row in rows}) == len(rows)
+    audit.check(job["job"] == name and bound and unique and evaluated == charged,
+                "budget", f"One matching charge per evaluation (attempt, solution, job, protocol):{name}")
+
+
+def collect_manifest(audit, name, item, manifests):
+    manifest_path = item["path"] / "source-manifest.json"
+    job = item["job"]
+    if not manifest_path.is_file():
+        toy = ((name == "admissibility" and job["kind"] == "admissibility") or
+               (name.startswith("early-late-") and job["kind"] == "early_late"))
+        audit.check(toy, "provenance", f"Missing source-manifest.json:{name}")
+        return
+    manifest = load(manifest_path)
+    audit.check(manifest["seed"] == job.get("model_seed") and manifest["seed"] in MODELS,
+                "provenance", f"Source model seed:{name}")
+    manifests[manifest["seed"]].append((name, manifest))
+    source = Path(manifest["source_path"])
+    audit.check(source.is_file() and sha(source) == manifest["checkpoint_sha256"],
+                "provenance", f"Historical weights hash:{name}")
+
+
+def check_publication_keys(audit, analysis):
+    """Check all coordinates and pair endpoints before numerical comparisons."""
+    budgets = ("attempts", "time")
+    comparisons = ("RT", "TE")
+    searches = expected_searches()
+    oracles = [f"oracle-{model}" for model in MODELS]
+    orders = ("mask-0.25-8", "mask-0.25-16", "mask-0.5-8", "mask-0.5-16", "packing-8", "packing-16")
+    pairs = [(model, budget, seed, comparison,
+              f"search-{model}-{budget}-{seed}-{comparison[0]}", f"search-{model}-{budget}-{seed}-{comparison[1]}")
+             for model, budget, seed, comparison in product(MODELS, budgets, SEEDS, comparisons)]
+    coordinates = ("model_seed", "budget", "search_seed")
+    tables = (
+        ("search_runs", ("job",), product(searches)),
+        ("oracle_runs", ("job",), product(oracles)),
+        ("frontiers", ("job",), product(searches + oracles)),
+        ("paired", coordinates + ("comparison", "left_job", "right_job"), pairs),
+        ("paired_summary_by_model", ("model_seed", "budget", "comparison"), product(MODELS, budgets, comparisons)),
+        ("common_byte_pairs", coordinates + ("tensor_bytes",), product(MODELS, budgets, SEEDS, (12488, 22792, 39112))),
+        ("early_late_pairs", ("stream_seed",), product(range(9911, 9917))),
+        ("cache_pairs", ("model_seed", "stream_seed"), product(MODELS, (9921, 9922, 9923))),
+        ("order_pairs", ("model_seed", "pair"), product(MODELS, orders)),
+    )
+    for table, fields, expected in tables:
+        rows = analysis.get(table)
+        correct = isinstance(rows, list) and all(
+            isinstance(row, dict) and all(type(row.get(field)) in (str, int) for field in fields)
+            for row in rows)
+        if correct:
+            actual = Counter(tuple(row[field] for field in fields) for row in rows)
+            correct = actual == Counter(expected)
+        audit.check(correct, "published", f"Exactly one row per expected key:{table}")
+
+
+def load_publication(audit, published, protocol_sha):
+    if published is None:
+        audit.warn("Published analysis not requested; rerun with --analysis to verify numerical summaries.")
+        return None
+    if not Path(published).is_file():
+        audit.check(False, "published", f"Missing analysis file:{published}")
+        return None
+    raw = Path(published).read_bytes()
+    analysis = json.loads(raw)
+    audit.facts["published_analysis_sha256"] = hashlib.sha256(raw).hexdigest()
+    audit.check(analysis["status"] == "complete" and not analysis["issues"] and not analysis["missing_jobs"] and not analysis["failed_jobs"],
+        "published", "Published completeness/issues")
+    audit.check(analysis["protocol_sha256"] == protocol_sha and analysis["hypervolume_reference"] == [2., 1.05]
+        and analysis["normalization_area"] == 2.1, "published", "Fixed objective/reference/protocol")
+    check_publication_keys(audit, analysis)
+    return None if audit.failures else analysis
+
+
 def main(run, published=None):
     audit = Audit()
     run = Path(run).resolve()
-    protocol, ledger = load(run / "protocol.json"), load(run / "resource-ledger.json")
+    protocol = load(run / "protocol.json")
+    analysis = load_publication(audit, published, protocol["protocol_sha256"])
+    if audit.failures:
+        return audit.report(run)
+    ledger = load(run / "resource-ledger.json")
     ready, tuned, initial = catalogs()
     attempts = lines(run / "mlp-attempts.jsonl")
     origin = ledger["started_at"]
@@ -244,7 +334,9 @@ def main(run, published=None):
         original = Path(record["origin_execution"]) / "jobs" / name
         copied = run / "jobs" / name
         for relative, digest in record["evidence_file_hashes"].items():
-            audit.check(sha(original / relative) == sha(copied / relative) == digest, "reuse", f"Original/copied byte identity:{name}/{relative}")
+            audit.check((original / relative).is_file() and (copied / relative).is_file()
+                        and sha(original / relative) == sha(copied / relative) == digest,
+                        "reuse", f"Original/copied byte identity:{name}/{relative}")
         audit.check(load(copied / "job.json")["protocol_sha256"] == record["origin_protocol_sha256"], "reuse", f"Original protocol retained:{name}")
 
     jobs = {}
@@ -263,10 +355,7 @@ def main(run, published=None):
         audit.check(resource["resources"]["minimum_available_ram_bytes"] >= 4*1024**3, "resources", f"RAMreserve≥4GiB:{path.name}")
         if path.name not in expected_reuse:
             audit.check(job["protocol_sha256"] == protocol["protocol_sha256"], "provenance", f"Fresh execution protocol:{path.name}")
-        row_attempts = {row.get("global_attempt") for row in rows}
-        charged = {row["attempt"] for row in attempts if row["job"] == path.name and row["purpose"] == "full_validation"
-            and row["protocol_sha256"] == job["protocol_sha256"]}
-        audit.check(row_attempts == charged, "budget", f"Every full evaluation charged exactly once:{path.name}")
+        check_evaluation_charges(audit, path.name, job, rows, attempts)
 
     planned = {value["job"] for value in protocol["jobs"]} | {f"finalize-{model}" for model in MODELS}
     audit.check(set(jobs) == planned and len(jobs) == 97, "completeness", "94 planned jobs +3 finalizations")
@@ -326,11 +415,7 @@ def main(run, published=None):
     manifests = defaultdict(list)
     full_rows = []
     for name, item in jobs.items():
-        manifest_path = item["path"] / "source-manifest.json"
-        if manifest_path.exists():
-            manifest = load(manifest_path)
-            manifests[manifest["seed"]].append((name, manifest))
-            audit.check(sha(manifest["source_path"]) == manifest["checkpoint_sha256"], "provenance", f"Historical weights hash:{name}")
+        collect_manifest(audit, name, item, manifests)
         for row in item["rows"]:
             if row.get("status") != "finite":
                 continue
@@ -496,12 +581,7 @@ def main(run, published=None):
         final_count += len(result["selected"])
     audit.facts.update(selected_test_rows=final_count, baseline_test_rows=3)
 
-    if published and Path(published).exists():
-        analysis = load(published)
-        audit.check(analysis["status"] == "complete" and not analysis["issues"] and not analysis["missing_jobs"] and not analysis["failed_jobs"],
-            "published", "Published completeness/issues")
-        audit.check(analysis["protocol_sha256"] == protocol["protocol_sha256"] and analysis["hypervolume_reference"] == [2., 1.05]
-            and analysis["normalization_area"] == 2.1, "published", "Fixed objective/reference/protocol")
+    if analysis is not None:
         frontiers = {value["job"]: value for value in analysis["frontiers"]}
         published_runs = {row["job"]: row for row in analysis["search_runs"] + analysis["oracle_runs"]}
         for summary in published_runs.values():
@@ -574,13 +654,9 @@ def main(run, published=None):
         audit.check(len(analysis["early_late_pairs"]) == 6 and all(row["valid"] for row in analysis["early_late_pairs"])
             and len(analysis["cache_pairs"]) == 9 and all(row["valid"] for row in analysis["cache_pairs"]),
             "published", "All independent paired series represented")
-        audit.facts["published_analysis_sha256"] = sha(published)
-    else:
-        audit.warn("Published analysis was absent/not requested; rerun this audit after publication to verify its numerical summaries.")
     audit.warn("No model, dataset, logits or checkpoint tensor was loaded. CE/F1 and tensor content parity rely on recorded execution witnesses and earlier independent tests; this audit checks stored-normalization arithmetic, provenance and hashes.")
     audit.warn("Absence of unlogged oracle/test reads cannot be proved from event files alone; frozen source review plus fresh charged evaluations provide the isolation evidence.")
-    return {"status": "passed" if not audit.failures else "failed", "run": str(run), "verifier_sha256": sha(__file__),
-        "checks": dict(audit.counts), "failures": audit.failures, "limitations": audit.warnings, "facts": audit.facts}
+    return audit.report(run)
 
 
 if __name__ == "__main__":

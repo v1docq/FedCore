@@ -11,8 +11,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from fedcore.algorithm.low_rank.approximation import solve_weighted
-from fedcore.algorithm.low_rank.structured_profiles import balanced_factors
+from fedcore.algorithm.low_rank.structured_profiles import _svd, _pair
 from fedcore.algorithm.low_rank.statistics import (
     StatisticsPassport, empty_second_moment, update_second_moment, finish_second_moment,
 )
@@ -252,8 +251,12 @@ class LoSparseTrainingLinear(nn.Module):
         self.factors = _factors(self.in_features, self.out_features, spec.rank,
                                 dtype=layer.weight.dtype, device=layer.weight.device)
         if spec.rank:
-            identity = torch.eye(self.in_features, dtype=torch.float64)
-            pair = balanced_factors(solve_weighted(layer.weight, identity, spec.rank), method="losparse_init")
+            # Identity-weighted approximation is ordinary truncated SVD.
+            # Economy-size factors avoid an in_features squared metric.
+            u, s, vh = _svd(layer.weight.detach().double(), "LoSparse initial operator")
+            root = s[:spec.rank].sqrt()
+            pair = _pair(u[:, :spec.rank] * root, root[:, None] * vh[:spec.rank],
+                         layer.weight, {"method": "losparse_init"})
             with torch.no_grad():
                 self.factors.left.weight.copy_(pair.left)
                 self.factors.right.weight.copy_(pair.right)
