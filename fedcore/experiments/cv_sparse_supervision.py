@@ -13,7 +13,7 @@ import sys
 import threading
 import time
 
-from .cv_sparse_protocol import PilotProtocol
+from .cv_sparse_protocol import PilotProtocol, validate_continuation_output
 
 
 class MonitorAction(str, Enum):
@@ -81,6 +81,8 @@ def expire_owned_worker(child, pgid, deadline_fired):
 
 
 def supervise(data_root, output_root, manifest, *, continuation_parent=None, parent_inventory=None):
+    if continuation_parent is not None:
+        validate_continuation_output(continuation_parent, output_root)
     if os.name != 'posix':
         raise RuntimeError('The A100 supervisor requires Linux process-group isolation')
     import psutil
@@ -212,6 +214,8 @@ def main(argv=None):
     parser.add_argument('--execute', action='store_true')
     args = parser.parse_args(argv)
     if not args.execute:
+        if args.continuation_parent is not None:
+            validate_continuation_output(args.continuation_parent, args.output_root)
         print(json.dumps({'protocol': PilotProtocol().payload(), 'protocol_sha256': PilotProtocol().sha256,
                           'status': 'dry_run', 'cuda_context_opened': False}))
         return 0

@@ -17,7 +17,7 @@ import sys
 import time
 import traceback
 
-from .cv_sparse_protocol import PilotProtocol, digest, eligible_finalists
+from .cv_sparse_protocol import PilotProtocol, digest, eligible_finalists, validate_continuation_output
 from .cv_sparse_runtime import (Output, PilotFatal, PilotStop, Runtime, admit_free_gpu,
     checkpoint, evaluate, independent_torchscript, paired_latency, preparation,
     recover, recovery_tape, sha256_file, torchscript_artifact, verify_loaded_sources)
@@ -114,9 +114,8 @@ def inspect_parent(parent_root, inventory_path):
 
 
 def continuation_preparation(data_root, output_root, manifest, parent_root, inventory):
-    root, output = Path(parent_root).resolve(), Path(output_root).resolve()
-    if output.is_relative_to(root) or root.is_relative_to(output):
-        raise ValueError('Continuation and immutable parent require disjoint output trees')
+    root = Path(parent_root).resolve()
+    validate_continuation_output(root, output_root)
     prepared = preparation(data_root, output_root, manifest, PilotProtocol())
     parent = inspect_parent(root, inventory)
     if 'fedcore/experiments/cv_sparse_continuation.py' not in prepared['source']['verified_package_files_sha256']:
