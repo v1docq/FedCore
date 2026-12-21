@@ -88,6 +88,11 @@ def _same_state_shape(actual, expected):
 
 
 def describe_model(model):
+    from fedcore.algorithm.pruning.sparse.checkpoint import validate_sparse_storage
+    try:
+        validate_sparse_storage(model)
+    except ValueError as error:
+        raise CheckpointError(str(error)) from error
     _validate_remapped_state(model)
     return _describe_model(model, {}, '')
 
@@ -276,11 +281,46 @@ def _validate_p3_state(model, state, architecture):
                 raise CheckpointError('CTR affine correction conflicts with its basis and mean')
 
 
+def _validate_moe_graph(model):
+    router = model.router
+    count = model.num_experts
+    if (type(model.experts) is not nn.ModuleList or len(model.experts) != count
+            or any(expert is None for expert in model.experts)
+            or type(model.top_k) is not int or not 1 <= model.top_k <= count
+            or type(router) is not nn.Linear or router.in_features != model.d_model
+            or router.out_features != count or router.weight is None
+            or router.weight.shape != (count, model.d_model)
+            or (router.bias is not None and router.bias.shape != (count,))):
+        raise CheckpointError('MoE router and experts must match the declared dimensions')
+
+
 def _describe_model(model, seen, path):
     """Only encode constructors from a fixed allowlist; never arbitrary Python."""
     if id(model) in seen:
         return {'type': 'ModuleAlias', 'target': seen[id(model)]}
     seen[id(model)] = path
+    from fedcore.algorithm.pruning.sparse.checkpoint import describe_sparse
+    try:
+        sparse_description = describe_sparse(model)
+    except (TypeError, ValueError, KeyError) as error:
+        raise CheckpointError('Invalid declared sparse representation') from error
+    if sparse_description is not None:
+        return sparse_description
+    from fedcore.algorithm.pruning.sparse.moe import ReferenceMoE
+    if type(model) is ReferenceMoE:
+        from fedcore.algorithm.pruning.sparse.checkpoint import _guard, _bound
+        try:
+            _guard(model)
+            _validate_moe_graph(model)
+            model.validate_state()
+            config = model.representation_config()
+            _bound(config)
+        except (ValueError, TypeError, KeyError) as error:
+            raise CheckpointError('Invalid MoE representation') from error
+        children = {name: _describe_model(child, seen, f'{path}.{name}' if path else name)
+                    for name, child in model._modules.items() if child is not None}
+        return {'type': 'SparseMoE', 'version': 1, 'config': config,
+                'dtype': str(model.router.weight.dtype), 'children': children}
     from fedcore.algorithm.low_rank.architecture_checkpoint import describe_p5
     try:
         description = describe_p5(model)
@@ -321,6 +361,15 @@ def _describe_model(model, seen, path):
                     for name, child in model._modules.items() if child is not None}
         if not all(children.values()):
             return None
+        from fedcore.algorithm.low_rank.structured_layers import FactorizedLinear
+        from fedcore.algorithm.pruning.sparse.layers import PackedNMLinear, IndexedResidualLinear
+        compact_projections = (FactorizedLinear, PackedNMLinear, IndexedResidualLinear)
+        if type(model) is ReferenceMLP and any(type(child) in compact_projections for child in model.children()):
+            # Bias-free rank-zero packed projections have only buffers.
+            dtype = (model.up_proj.values.dtype if type(model.up_proj) is PackedNMLinear
+                     else next(model.up_proj.parameters()).dtype)
+            return {'type': 'SparseExpertMLP', 'config': model.representation_config(),
+                    'dtype': str(dtype), 'children': children}
         return {'type': type(model).__name__, 'config': model.representation_config(),
                 'dtype': str(next(model.parameters()).dtype), 'children': children}
     from fedcore.algorithm.low_rank.structured_layers import (FactorizedLinear,
@@ -370,9 +419,13 @@ def _describe_model(model, seen, path):
                 'out_features': model.out_features, 'bias': model.bias is not None}}
     if type(model) in (nn.Conv1d, nn.Conv2d, nn.Embedding):
         return _dense_description(model, type(model))
-    if type(model) in (nn.Sequential, nn.ModuleDict):
-        children = {name: _describe_model(child, seen, f'{path}.{name}' if path else name)
-                    for name, child in model._modules.items() if child is not None}
+    if type(model) in (nn.Sequential, nn.ModuleDict, nn.ModuleList):
+        children = {}
+        for name, child in model._modules.items():
+            if child is not None:
+                children[name] = _describe_model(child, seen, f'{path}.{name}' if path else name)
+            elif type(model) is nn.ModuleList:
+                children[name] = {'type': 'None'}
         return {'type': type(model).__name__, 'children': children} if all(children.values()) else None
     if type(model) in (nn.ReLU, nn.Identity, nn.Sigmoid, nn.Tanh, nn.Flatten, nn.Dropout):
         args = {}
@@ -410,19 +463,62 @@ def _build_model(description, seen, path, state=None):
         if set(description) != {'type', 'target'} or description.get('target') not in seen:
             raise CheckpointError('Invalid or forward module alias reference')
         return seen[description['target']]
-    if description.get('type') in ('Sequential', 'ModuleDict'):
+    if description.get('type') in ('Sequential', 'ModuleDict', 'ModuleList'):
         if not isinstance(description.get('children'), Mapping):
             raise CheckpointError('Sequential architecture requires named children')
-        model = nn.Sequential() if description['type'] == 'Sequential' else nn.ModuleDict()
+        model = {'Sequential': nn.Sequential, 'ModuleDict': nn.ModuleDict,
+                 'ModuleList': nn.ModuleList}[description['type']]()
         seen[path] = model
         for name, child in description['children'].items():
             if not isinstance(name, str) or not name or '.' in name:
                 raise CheckpointError('Invalid child module name')
+            if type(model) is nn.ModuleList:
+                if name != str(len(model)):
+                    raise CheckpointError('ModuleList requires consecutive ordered indices')
+                if child == {'type': 'None'}:
+                    model.add_module(name, None)
+                    continue
             model.add_module(name, _build_model(child, seen, f'{path}.{name}' if path else name, state))
         return model
     from fedcore.models.network_impl.decomposed_layers import DecomposableLayers
     decomposed = {cls.__name__: cls for cls in DecomposableLayers.values()}
     kind = description.get('type')
+    if kind == 'SparseMoE':
+        from fedcore.algorithm.pruning.sparse.moe import ReferenceMoE
+        from fedcore.algorithm.pruning.sparse.checkpoint import _bound
+        if (set(description) != {'type', 'version', 'config', 'dtype', 'children'}
+                or type(description['version']) is not int or description['version'] != 1
+                or description['dtype'] not in ('torch.float32', 'torch.float64')
+                or not isinstance(description['children'], dict)):
+            raise CheckpointError('Invalid sparse MoE descriptor')
+        config, children = description['config'], description['children']
+        try:
+            _bound(config)
+            if set(children) != ({'router', 'experts', 'shared'} if config['shared'] else {'router', 'experts'}):
+                raise ValueError('Invalid MoE children')
+            with torch.random.fork_rng(devices=[]):
+                model = ReferenceMoE.from_config(config, device='cpu', dtype=getattr(torch, description['dtype'][6:]))
+            router = children['router']
+            if not isinstance(router, dict) or (router.get('type') != 'ModuleAlias'
+                    and router != _dense_description(model.router, nn.Linear)):
+                raise ValueError('Router constructor disagrees with MoE configuration')
+            seen[path] = model
+            for name, child in children.items():
+                model._modules[name] = _build_model(child, seen, f'{path}.{name}' if path else name, state)
+            _validate_moe_graph(model)
+            if (model.router.bias is not None) != config['router_bias']:
+                raise ValueError('Router bias disagrees with MoE configuration')
+        except (ValueError, TypeError, KeyError) as error:
+            raise CheckpointError('Invalid sparse MoE architecture') from error
+        return model
+    if kind == 'SparseRepresentation':
+        from fedcore.algorithm.pruning.sparse.checkpoint import build_sparse
+        try:
+            model = build_sparse(description)
+        except (ValueError, TypeError, KeyError, RuntimeError) as error:
+            raise CheckpointError('Invalid sparse representation descriptor') from error
+        seen[path] = model
+        return model
     if kind == 'P5Architecture':
         from fedcore.algorithm.low_rank.architecture_checkpoint import build_p5
         try:
@@ -533,11 +629,14 @@ def _build_model(description, seen, path, state=None):
         except (TypeError, ValueError, KeyError) as error:
             raise CheckpointError('Invalid P3 projection representation constructor') from error
         return model
-    if kind in ('ReferenceAttention', 'ReferenceMLP'):
+    if kind in ('ReferenceAttention', 'ReferenceMLP', 'SparseExpertMLP'):
         from fedcore.algorithm.low_rank.coupled_layers import ReferenceAttention, ReferenceMLP
         from fedcore.algorithm.low_rank.structured_layers import FactorizedLinear
+        from fedcore.algorithm.pruning.sparse.layers import PackedNMLinear, IndexedResidualLinear
+        sparse_expert = kind == 'SparseExpertMLP'
+        reference_kind = 'ReferenceMLP' if sparse_expert else kind
         config, children = description.get('config'), description.get('children')
-        if (not isinstance(config, dict) or config.get('layer_type') != kind
+        if (not isinstance(config, dict) or config.get('layer_type') != reference_kind
                 or type(config.get('version')) is not int or config['version'] != 1
                 or description.get('dtype') not in ('torch.float32', 'torch.float64')
                 or not isinstance(children, dict)):
@@ -567,6 +666,10 @@ def _build_model(description, seen, path, state=None):
                             or restored.right.bias is not None
                             or (restored.left.bias is None) != (expected.bias is None)):
                         raise ValueError('Invalid reference graph projection factors')
+                elif sparse_expert and type(restored) in (PackedNMLinear, IndexedResidualLinear):
+                    if (restored.in_features != expected.in_features or restored.out_features != expected.out_features
+                            or (restored.bias is None) != (expected.bias is None)):
+                        raise ValueError('Sparse expert factor dimensions do not match')
                 elif (type(restored) is not nn.Linear or restored.weight.shape != expected.weight.shape
                       or (restored.bias is None) != (expected.bias is None)):
                     raise ValueError('Reference graph projection dimensions do not match')
@@ -595,6 +698,11 @@ def _build_model(description, seen, path, state=None):
                     config['rank'], config['bias'], dtype=dtype)
                 seen[path] = model
                 model.left, model.right = child('left'), child('right')
+                # Dense child descriptions do not carry a dtype. Structured
+                # children already declare their own component precisions.
+                for factor in (model.left, model.right):
+                    if type(factor) is nn.Linear:
+                        factor.to(dtype=dtype)
             elif kind == 'SharedBasisLinear':
                 model = SharedBasisLinear(config['in_features'], config['out_features'],
                     config['rank'], config['bias'], dtype=dtype)
@@ -771,6 +879,11 @@ class CheckpointManager:
             from fedcore.algorithm.low_rank.topology import inspect_topology
             if inspect_topology(model).storage_aliases:
                 raise CheckpointError('Checkpoint restoration does not support shared storage views anywhere in the model')
+            from fedcore.algorithm.pruning.sparse.checkpoint import validate_sparse_storage
+            try:
+                validate_sparse_storage(model)
+            except ValueError as error:
+                raise CheckpointError(str(error)) from error
         candidate = deepcopy(model) if model is not None else (
             model_factory() if model_factory is not None else _build_model(payload.get('architecture'), {}, '', state))
         if not isinstance(candidate, nn.Module):
@@ -843,6 +956,12 @@ class CheckpointManager:
                 if any(buffers[path].shape!=source.shape or buffers[path].dtype!=source.dtype for path in group):
                     raise CheckpointError('Incompatible checkpoint buffer aliases')
             _retie_buffers(candidate,groups)
+        from fedcore.algorithm.pruning.sparse.checkpoint import validate_sparse_storage
+        try:
+            validate_sparse_storage(candidate)
+            validate_sparse_storage(candidate, state)
+        except ValueError as error:
+            raise CheckpointError(str(error)) from error
         _validate_remapped_state(candidate)
         _validate_remapped_state(candidate, state, architecture=payload.get('architecture'))
         buffer_ties = _validate_tied_buffers(candidate,state)
@@ -851,9 +970,15 @@ class CheckpointManager:
             raise CheckpointError('Checkpoint keys or tensor shapes do not match the architecture')
         _validate_p3_state(candidate, state, payload.get('architecture'))
         from fedcore.algorithm.low_rank.architecture_checkpoint import validate_p5_state
+        from fedcore.algorithm.pruning.sparse.checkpoint import validate_sparse_state
         for path, layer in module_paths(candidate).items():
             try:
                 validate_p5_state(layer, state, path + '.' if path else '')
+                validate_sparse_state(layer, state, path + '.' if path else '')
+                from fedcore.algorithm.pruning.sparse.moe import ReferenceMoE
+                if type(layer) is ReferenceMoE:
+                    _validate_moe_graph(layer)
+                    layer.validate_state(state, path + '.' if path else '')
             except (TypeError, ValueError, KeyError) as error:
                 raise CheckpointError('Invalid P5 architecture state') from error
         # assign retains each tensor dtype; restoration never mutates supplied models.
