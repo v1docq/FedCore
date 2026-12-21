@@ -6,6 +6,8 @@ dtype views have no unambiguous element unit and are refused for that budget.
 """
 from __future__ import annotations
 
+from collections import deque
+from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 import hashlib
@@ -51,16 +53,25 @@ class PhysicalStorage:
     parameter_numel: int
 
 
+def _contains_tensor(value, seen):
+    if isinstance(value, torch.Tensor):
+        return True
+    if id(value) in seen:
+        return False
+    if isinstance(value, Mapping):
+        seen.add(id(value))
+        return any(_contains_tensor(k, seen) or _contains_tensor(v, seen) for k, v in value.items())
+    if isinstance(value, (tuple, list, set, frozenset, deque)):
+        seen.add(id(value))
+        return any(_contains_tensor(item, seen) for item in value)
+    return False
+
+
 def _slots(model):
+    if not isinstance(model, nn.Module):
+        raise CandidateStorageError("UnsupportedStorage", "model", "A torch Module with registered tensor state is required")
     for module_path, module in module_paths(model).items():
-        def contains_tensor(value, seen):
-            if isinstance(value, torch.Tensor):
-                return True
-            if type(value) in (tuple, list, dict, set) and id(value) not in seen:
-                seen.add(id(value))
-                return any(contains_tensor(item, seen) for item in ((*value.keys(), *value.values()) if type(value) is dict else value))
-            return False
-        if any(contains_tensor(value, set()) for name, value in vars(module).items()
+        if any(_contains_tensor(value, set()) for name, value in vars(module).items()
                if name not in ("_parameters", "_buffers", "_modules")):
             raise CandidateStorageError("UnsupportedTensorReference", module_path,
                 "Tensor references outside registered parameters/buffers are not supported by owned model copying")
@@ -72,7 +83,7 @@ def _slots(model):
                             or tensor.layout != torch.strided or tensor.is_quantized or tensor.is_conj() or tensor.is_neg()):
                         raise CandidateStorageError("UnsupportedStorage", path,
                             "Only ordinary strided CPU tensors without lazy conjugate/negative view bits are supported")
-                    yield module, name, tensor, TensorView(path, category, str(tensor.dtype),
+                    yield tensor, TensorView(path, category, str(tensor.dtype),
                         tuple(tensor.shape), tuple(tensor.stride()), tensor.storage_offset(),
                         category == "parameter" or name not in module._non_persistent_buffers_set,
                         tensor.requires_grad, path)
@@ -84,12 +95,8 @@ def _raw(storage):
 
 def capture_inventory(model, *, prefix="model"):
     """Immutable full-storage metadata, including nonpersistent buffer data."""
-    if not isinstance(model, nn.Module):
-        raise CandidateStorageError("UnsupportedStorage", "model", "A torch Module with registered tensor state is required")
     groups, object_paths = {}, {}
-    for _module, _name, tensor, view in _slots(model):
-        if tensor.device.type != "cpu" or tensor.layout != torch.strided or tensor.is_conj() or tensor.is_neg():
-            raise CandidateStorageError("UnsupportedStorage", view.path, "Only dense strided CPU tensor storage is supported")
+    for tensor, view in _slots(model):
         storage = tensor.untyped_storage()
         object_paths.setdefault(id(tensor), []).append(view.path)
         identity = storage._cdata
@@ -199,26 +206,18 @@ def storage_guard(extra_bytes, max_peak_bytes):
 
 @torch.no_grad()
 def clone_preserving_storages(model, *, max_peak_bytes):
-    """Copy Python shells and restore exact tensor/view/storage relationships."""
-    inventory = capture_inventory(model)
-    size = sum(record.nbytes for record in inventory)
-    # deepcopy temporaries and the final raw backing-storage copies coexist.
-    storage_guard(3 * size, max_peak_bytes)
-    work = deepcopy(model)
-    originals, copies = module_paths(model), module_paths(work)
-    storages, tensors = {}, {}
-    for path, original in originals.items():
-        target = copies[path]
-        for category in ("_parameters", "_buffers"):
-            for name, tensor in getattr(original, category).items():
-                if tensor is None:
-                    continue
-                if id(tensor) not in tensors:
-                    identity = tensor.untyped_storage()._cdata
-                    if identity not in storages:
-                        storages[identity] = _raw(tensor.untyped_storage()).clone().untyped_storage()
-                    view = torch.empty(0, dtype=tensor.dtype).set_(storages[identity], tensor.storage_offset(),
-                                                                 tensor.size(), tensor.stride())
-                    tensors[id(tensor)] = nn.Parameter(view, requires_grad=tensor.requires_grad) if isinstance(tensor, nn.Parameter) else view.requires_grad_(tensor.requires_grad)
-                getattr(target, category)[name] = tensors[id(tensor)]
-    return work
+    """Preseed deepcopy with owned views so it never materializes each Parameter."""
+    tensors = {id(tensor): tensor for tensor, _ in _slots(model)}
+    storages = {tensor.untyped_storage()._cdata: tensor.untyped_storage() for tensor in tensors.values()}
+    storage_guard(sum(storage.nbytes() for storage in storages.values()), max_peak_bytes)
+    copies = {key: _raw(storage).clone().untyped_storage() for key, storage in storages.items()}
+    memo = {}
+    for identity, tensor in tensors.items():
+        backing = copies[tensor.untyped_storage()._cdata]
+        view = torch.empty(0, dtype=tensor.dtype).set_(backing, tensor.storage_offset(),
+                                                      tensor.size(), tensor.stride())
+        if isinstance(tensor, nn.Parameter):
+            memo[identity] = nn.Parameter(view, requires_grad=tensor.requires_grad)
+        else:
+            memo[identity] = view.requires_grad_(tensor.requires_grad)
+    return deepcopy(model, memo)
