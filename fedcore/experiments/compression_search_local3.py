@@ -14,7 +14,6 @@ import json
 import os
 from pathlib import Path
 import platform
-import shutil
 import subprocess
 import sys
 import time
@@ -22,6 +21,7 @@ import traceback
 
 from .compression_search_local2 import (
     _telemetry, append_event, count_lines, read_json, source_hashes, write_json)
+from .compression_search_archive import pinned_json
 from .compression_search_local3_protocol import (
     MATRIX_LIMIT, MLP_LIMIT, PLANNED_MATRIX, PLANNED_MLP, RESOURCE_MAX_GAP,
     SPLITS, STAGE_SECONDS, metadata_tapes, resource_coverage, schedule)
@@ -29,11 +29,16 @@ from .compression_search_local3_protocol import (
 REPO = Path(__file__).resolve().parents[2]
 MODULE = "fedcore.experiments.compression_search_local3"
 PLAN = REPO/"docs/svd_compression/PLAN_ISSUE_99_LOCAL_3.md"
-PUBLISHED_INVENTORY = REPO/"docs/svd_compression/results/issue-99-local-2-2026-10-21/artifact-manifest.json"
+PUBLISHED_INVENTORY = "docs/svd_compression/results/issue-99-local-2-2026-10-21/artifact-manifest.json"
+PUBLISHED_INVENTORY_SHA256 = "5e15e0dc4619f8c033ec73bec206b30e0f204cb7924d2a8be2fe054334a74586"
 
 
 def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def _published_inventory():
+    return pinned_json(REPO, PUBLISHED_INVENTORY, PUBLISHED_INVENTORY_SHA256)
 
 
 def source_witnesses(source_root, matrix_root):
@@ -57,7 +62,8 @@ def source_witnesses(source_root, matrix_root):
         if path.resolve().parent != matrix_root.resolve() or sha(path) != record["source_sha256"]:
             raise RuntimeError("Historical matrix manifest/source changed")
         matrix[path.name] = sha(path)
-    published = {row["path"]: row["sha256"] for row in read_json(PUBLISHED_INVENTORY)}
+    inventory, _ = _published_inventory()
+    published = {row["path"]: row["sha256"] for row in inventory}
     for prefix, current in (("sources/", files), ("matrix-sources/", matrix)):
         for relative, digest in current.items():
             if published.get(prefix+relative) != digest:
@@ -68,7 +74,7 @@ def source_witnesses(source_root, matrix_root):
 def verify_frozen(protocol):
     if source_hashes() != protocol["source_files"] or sha(PLAN) != protocol["approved_plan_sha256"]:
         raise RuntimeError("Frozen executed source or approved plan changed")
-    if sha(PUBLISHED_INVENTORY) != protocol["published_inventory_sha256"]:
+    if _published_inventory()[1] != protocol["published_inventory_sha256"]:
         raise RuntimeError("Published historical source inventory changed")
     for root_key, files_key in (("source_root", "expected_source_files"),
                                ("matrix_source_root", "expected_matrix_files")):
@@ -289,7 +295,7 @@ def run_package(output, source_root, matrix_source_root):
         source_root=str(source_root), matrix_source_root=str(matrix_source_root),
         expected_source_files=expected, expected_matrix_files=matrices,
         metadata_tapes=tapes,
-        published_inventory_sha256=sha(PUBLISHED_INVENTORY),
+        published_inventory_sha256=_published_inventory()[1],
         schedule=list(schedule()), stage_seconds=STAGE_SECONDS,
         matrix_schedule=[row for job in schedule() if job["kind"] == "matrix"
                          for row in session_schedule(job["n"], job["session_id"])],
@@ -352,6 +358,17 @@ def run_package(output, source_root, matrix_source_root):
     return ledger
 
 
+def attempt_journal_witnesses(output):
+    """Bind counts and digests to the same bytes for the independent file audit."""
+    counts, digests = {}, {}
+    for kind in ("mlp", "matrix"):
+        path = Path(output)/f"{kind}-attempts.jsonl"
+        raw = path.read_bytes() if path.exists() else None
+        counts[kind] = sum(bool(line.strip()) for line in raw.decode("utf-8").splitlines()) if raw is not None else 0
+        digests[kind] = hashlib.sha256(raw).hexdigest() if raw is not None else None
+    return dict(counts=counts, journal_sha256=digests)
+
+
 def finalize_package(output, audit_path):
     """Publish the terminal status only after a file audit in the same clock."""
     output, audit_path = Path(output).resolve(), Path(audit_path).resolve()
@@ -359,24 +376,25 @@ def finalize_package(output, audit_path):
     if ledger["status"] != "awaiting_file_audit":
         raise RuntimeError("Only an awaiting_file_audit packet can be finalized once")
     verify_frozen(protocol)
-    audit = read_json(audit_path)
-    current = dict(mlp=count_lines(output/"mlp-attempts.jsonl"),
-                   matrix=count_lines(output/"matrix-attempts.jsonl"))
+    audit_bytes = audit_path.read_bytes()
+    audit = json.loads(audit_bytes)
+    witnesses = attempt_journal_witnesses(output)
+    current = witnesses["counts"]
     if (audit.get("status") != "passed" or audit.get("protocol_sha256") != protocol["protocol_sha256"]
-            or audit.get("counts", {}).get("mlp") != current["mlp"]
-            or audit.get("counts", {}).get("matrix") != current["matrix"]):
-        raise RuntimeError("Independent file audit failed or refers to different packet counters")
+            or audit.get("counts") != current or audit.get("journal_sha256") != witnesses["journal_sha256"]):
+        raise RuntimeError("Independent file audit failed or refers to different attempt journals")
     now = time.perf_counter()
     final = ledger["stages"][-1]
     in_time = now <= final["deadline"] and now <= protocol["package_started_at"]+7200
     validation = output/"validation"
     validation.mkdir(exist_ok=True)
     saved = validation/"independent-audit.json"
-    shutil.copyfile(audit_path, saved)
+    saved.write_bytes(audit_bytes)
     final["completed_at"] = now
     ledger.update(status=ledger["computation_status"] if in_time else "partial",
         elapsed_seconds=now-protocol["package_started_at"], finalized_at=now,
         independent_audit_sha256=sha(saved), finalization_within_deadline=in_time,
+        journal_sha256=witnesses["journal_sha256"],
         mlp_attempts=current["mlp"], matrix_attempts=current["matrix"])
     if not in_time:
         ledger["stop_reason"] = "File audit/finalization completed after its frozen deadline"

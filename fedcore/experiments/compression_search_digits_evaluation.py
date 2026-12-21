@@ -174,13 +174,18 @@ def load_source(job, ledger):
     seed = job["split_seed"]
     if seed not in SPLIT_SEEDS:
         raise PackageFatal("Unknown frozen Digits split seed")
-    attempt = ledger.charge("source_baseline_validation", f"M0-{seed}")
-    baseline_started = time.perf_counter()
+    check_deadline(job)
     directory = Path(job["output"]) / "sources" / str(seed)
     manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
     roles_path = directory / "roles.json"
     if file_sha256(roles_path) != manifest["roles_sha256"]:
         raise PackageFatal("Digits role passport changed after training")
+    passport = json.loads(roles_path.read_text(encoding="utf-8"))
+    if (manifest.get("split_seed") != seed or manifest.get("seed") != seed
+            or passport.get("split_seed") != seed or passport.get("stratification_seeds") != [seed, seed+1, seed+2]):
+        raise PackageFatal("Digits source split disagrees with the requested split")
+    attempt = ledger.charge("source_baseline_validation", f"M0-{seed}")
+    baseline_started = time.perf_counter()
     path = directory / "baseline.pt"
     if file_sha256(path) != manifest["checkpoint_sha256"]:
         raise PackageFatal("Digits baseline checkpoint changed")

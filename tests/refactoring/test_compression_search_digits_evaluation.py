@@ -108,3 +108,18 @@ def test_failed_execution_remains_charged_before_the_execution_effect(tmp_path, 
     assert len(path.read_text().splitlines()) == 1
     assert evaluator.rows[0]["status"] == "NumericalFailure"
     assert evaluator.rows[0]["completed_at"] >= evaluator.rows[0]["started_at"]
+
+
+def test_swapped_source_directories_are_rejected_before_baseline_or_tensor_access(tmp_path):
+    import hashlib
+
+    for directory_seed, seed in ((19901, 19911), (19911, 19901)):
+        directory = tmp_path / "sources" / str(directory_seed)
+        directory.mkdir(parents=True)
+        passport = directory / "roles.json"
+        passport.write_text(json.dumps({"split_seed": seed, "stratification_seeds": [seed, seed+1, seed+2]}))
+        (directory / "manifest.json").write_text(json.dumps(dict(seed=seed, split_seed=seed,
+            roles_sha256=hashlib.sha256(passport.read_bytes()).hexdigest())))
+        with pytest.raises(PackageFatal, match="split"):
+            source_evaluator(job(tmp_path, split_seed=directory_seed), TUNED_CATALOG)
+        assert not (tmp_path / "mlp-attempts.jsonl").exists()
