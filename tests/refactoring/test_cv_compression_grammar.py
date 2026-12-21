@@ -256,6 +256,38 @@ def test_cv_checkpoint_rejects_wrong_dtype_shapes_and_aliases(source):
         manager.restore(payload)
 
 
+@pytest.mark.parametrize("argument", ["model", "model_factory"])
+def test_cv_checkpoint_binds_supplied_model_to_saved_channel_coordinates(argument, tmp_path):
+    manager = CheckpointManager(tmp_path, auto_cleanup=False)
+    saved = make_cifar_resnet18(block_widths=(2,) * 8, channel_indices=((1, 3),) * 8).eval()
+    checkpoint = manager.serialize_to_bytes(saved)
+
+    def restore(target):
+        options = {argument: target if argument == "model" else lambda: target}
+        return manager.deserialize_from_bytes(checkpoint, **options)
+
+    candidate = make_cifar_resnet18(block_widths=(2,) * 8)
+    before = candidate.conv1.weight.detach().clone()
+    with pytest.raises(CheckpointError, match="CV architecture"):
+        restore(candidate)
+    assert torch.equal(candidate.conv1.weight, before)
+
+    restored = restore(CifarResNet18.from_config(saved.representation_config()))
+    assert restored.representation_config() == saved.representation_config()
+    torch.testing.assert_close(restored.state_dict(), saved.state_dict(), rtol=0, atol=0)
+
+
+def test_cv_explicit_target_rejects_boolean_coordinate_but_accepts_legacy_weights(tmp_path):
+    manager = CheckpointManager(tmp_path, auto_cleanup=False)
+    model = make_cifar_resnet18(block_widths=(2,) * 8)
+    payload = torch.load(io.BytesIO(manager.serialize_to_bytes(model)), weights_only=True)
+    payload["architecture"]["config"]["channel_indices"][0][1] = True
+    with pytest.raises(CheckpointError, match="CV architecture"):
+        manager.restore(payload, model=model)
+    restored = manager.restore(payload["state_dict"], model=model)
+    assert restored.representation_config() == model.representation_config()
+
+
 def test_low_rank_public_cv_boundary_publishes_success_only(source, calibration, tmp_path, monkeypatch):
     from fedcore.algorithm.low_rank.low_rank_opt import LowRankModel
     from fedcore.tools.registry.model_registry import ModelRegistry
