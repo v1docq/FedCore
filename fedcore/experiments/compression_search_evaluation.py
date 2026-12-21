@@ -31,6 +31,7 @@ from fedcore.tools.registry.checkpoint_manager import CheckpointManager
 from .compression_search_protocol import (
     DENSE_TENSOR_BYTES, G3_TENSOR_BYTE_BUDGET, MAX_PEAK_BYTES,
     MAX_WORKSPACE_BYTES, canonical_solution_id)
+from .compression_search_archive import HISTORICAL_MLP_SHA256, historical_record
 from .protocol import TensorSplit, stable_hash, tensor_hash
 
 
@@ -103,7 +104,10 @@ def predict(model, features):
 def historical_splits(seed, repo, *, include_test=False):
     """Recreate exact archived IDs/preprocessing, never generate a new split."""
     from sklearn.datasets import load_breast_cancer
-    archived = json.loads((Path(repo) / f"docs/svd_compression/results/local-2026-10-13/runs/mlp-seed-{seed}.json").read_text(encoding="utf-8"))
+    try:
+        archived, _ = historical_record(repo, seed)
+    except (OSError, RuntimeError, ValueError) as error:
+        raise PackageFatal(str(error)) from error
     data = load_breast_cancer()
     metadata, roles = archived["data"]["metadata"], archived["data"]["roles"]
     digest = lambda value: hashlib.sha256(np.ascontiguousarray(value).tobytes()).hexdigest()
@@ -166,7 +170,7 @@ def load_source(seed, historical_root, repo):
         raise PackageFatal("Historical baseline validation metrics differ")
     manifest = {"seed": seed, "source_path": str(path), "checkpoint_sha256": SOURCE_HASHES[seed],
         "normalized_identity": model_identity(model), "normalized_constructor": "exact nn.Sequential 30-128-64-2 ReLU",
-        "historical_record_sha256": file_sha256(Path(repo) / f"docs/svd_compression/results/local-2026-10-13/runs/mlp-seed-{seed}.json"),
+        "historical_record_sha256": HISTORICAL_MLP_SHA256[seed],
         "historical_data": archived["data"], "baseline_validation": measured, "tensor_bytes": DENSE_TENSOR_BYTES}
     # The evaluator receives no train/test tensors or labels.
     return EvaluationSource(seed, model, splits["calibration"], splits["validation"], manifest, measured, logits)

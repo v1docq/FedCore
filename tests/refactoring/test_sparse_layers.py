@@ -107,3 +107,53 @@ def test_prefixed_state_and_invalid_indexed_map():
     with pytest.raises(SparseDomainError) as error:
         module.validate_state(state, prefix="layer.")
     assert error.value.code == "invalid_support"
+
+
+@pytest.mark.parametrize("kind", ["nm", "indexed"])
+@pytest.mark.parametrize("mutation", ["duplicate", "out_of_range"])
+def test_nested_sparse_load_rejects_bad_support_before_any_layer_copy(kind, mutation):
+    if kind == "nm":
+        module = PackedNMLinear(8, 5, rank=2, dtype=torch.float64)
+        index_name = "indices"
+    else:
+        module = IndexedResidualLinear(8, 5, 2, 2, dtype=torch.float64)
+        index_name = "row_indices"
+    parent = torch.nn.Sequential(torch.nn.Sequential(module))
+    before = deepcopy(parent.state_dict())
+    state = deepcopy(before)
+    for value in state.values():
+        if value.is_floating_point():
+            value.fill_(1.)
+    parent.load_state_dict(state)
+    for name, value in state.items():
+        torch.testing.assert_close(parent.state_dict()[name], value)
+    parent.load_state_dict(before)
+    indices = state["0.0." + index_name].reshape(-1)
+    indices[1] = indices[0] if mutation == "duplicate" else 99
+    with pytest.raises(SparseDomainError, match="[Ii]ndices|[Ii]ndex|Residual row"):
+        parent.load_state_dict(state)
+    for name, value in before.items():
+        assert torch.equal(parent.state_dict()[name], value)
+
+
+@pytest.mark.parametrize("kind", ["nm", "indexed"])
+@pytest.mark.parametrize("shape", [(6,), (2, 9), (2, 3, 6), ()])
+def test_rank_zero_sparse_rejects_wrong_input_width(kind, shape):
+    module = (PackedNMLinear(8, 5, rank=0, bias=False) if kind == "nm" else
+              IndexedResidualLinear(8, 5, 0, 0, bias=False))
+    with pytest.raises(SparseDomainError):
+        module(torch.zeros(shape))
+
+
+@pytest.mark.parametrize("bias", [False, True])
+@pytest.mark.parametrize("shape", [(8,), (2, 3, 8), (0, 8)])
+def test_empty_indexed_residual_retains_zero_input_gradient(bias, shape):
+    module = IndexedResidualLinear(8, 5, 0, 0, bias=bias, dtype=torch.float64)
+    x = torch.randn(shape, dtype=torch.float64, requires_grad=True)
+    expected_x = x.detach().clone().requires_grad_()
+    expected = F.linear(expected_x, torch.zeros(5, 8, dtype=x.dtype), module.bias)
+    actual = module(x)
+    torch.testing.assert_close(actual, expected)
+    actual.sum().backward()
+    expected.sum().backward()
+    torch.testing.assert_close(x.grad, expected_x.grad)

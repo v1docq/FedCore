@@ -20,6 +20,43 @@ from torch import nn
 
 from fedcore.experiments import runner, svd_local_package as packet, svd_local_timing as timing
 from fedcore.experiments.protocol import ExperimentBundle, ProtocolError, TensorSplit, stable_hash, tensor_hash
+from scripts.analyze_svd_local_package import analyze
+
+
+@pytest.mark.parametrize("mismatch", ["foreign-timing", "foreign-transforms", "foreign-ledger",
+                                     "duplicate", "missing", "ledger-count", "initial", "selected"])
+def test_analysis_refuses_incomplete_or_foreign_transform_evidence(tmp_path, mismatch):
+    specs = [{"case_id": f"case-{i}", "rank": 8} for i in range(27)]
+    protocol = {"protocol_sha256": "frozen", "transforms": {"maximum_attempts": 27, "initial": specs[:12]},
+                "timing_schedule": []}
+    transforms = {"protocol_sha256": "frozen", "transform_attempts": 27,
+                  "rows": [{"spec": spec, "status": "succeeded"} for spec in specs],
+                  "selected_weighted": dict(specs[0])}
+    ledger = {"protocol_sha256": "frozen", "transform_attempts": 27}
+    timings = {"protocol_sha256": "frozen", "sessions": []}
+    files = {"protocol": protocol, "transforms": transforms, "timing": timings, "recovery": {}, "ledger": ledger}
+    if mismatch.startswith("foreign-"):
+        files[mismatch.removeprefix("foreign-")]["protocol_sha256"] = "unrelated"
+        message = "same protocol"
+    elif mismatch == "duplicate":
+        transforms["rows"][-1] = transforms["rows"][-2]
+        message = "27 unique"
+    elif mismatch == "missing":
+        transforms["rows"].pop()
+        message = "27 unique"
+    elif mismatch == "ledger-count":
+        ledger["transform_attempts"] = 26
+        message = "27 unique"
+    elif mismatch == "initial":
+        transforms["rows"][1]["spec"] = dict(specs[1], rank=2)
+        message = "predeclared transform"
+    else:
+        transforms["selected_weighted"] = dict(specs[0], rank=2)
+        message = "selected weighted transform"
+    for name, value in files.items():
+        (tmp_path / f"{name}.json").write_text(json.dumps(value), encoding="utf-8")
+    with pytest.raises(ValueError, match=message):
+        analyze(tmp_path, tmp_path / "output")
 
 
 @pytest.fixture(autouse=True)
