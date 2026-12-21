@@ -7,7 +7,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const document = [
   '# Второй локальный пакет issue #99: устойчивость поиска и цена раннего отказа',
   '21.10.2026 · PR #140 · численное исполнение f2c9dc5; служебные исправления 72beec3 и 13c3b38.',
-  '[Автономный HTML-отчёт](issue-99-local-2-report.html) · [Таблицы и исходные журналы](results/issue-99-local-2-2026-10-21) · [Утверждённый план](PLAN_ISSUE_99_LOCAL_2.md)',
+  '[Архивный HTML-отчёт](https://github.com/v1docq/FedCore/blob/8cfa54d2abdc1e56fc3dbbd457a06588fe4d6e52/docs/svd_compression/issue-99-local-2-report.html) · [Таблицы и исходные журналы](https://github.com/v1docq/FedCore/tree/8cfa54d2abdc1e56fc3dbbd457a06588fe4d6e52/docs/svd_compression/results/issue-99-local-2-2026-10-21) · [Утверждённый план](PLAN_ISSUE_99_LOCAL_2.md) · [Проверка SHA-256 и ограничения архива](issue99-local2-report-source/README.md)',
   ...Object.values(findings).map(section => `## ${section.title}\n\n${section.body}`),
   `## Проверки и воспроизведение
 
@@ -38,6 +38,6 @@ HTML построен из reviewed-snapshot.json через общий React/Re
 - validation/ — исходные журналы проверок, независимые проверяющие программы, аудиты и запись визуальной приёмки.
 - manifest.json — размеры и SHA-256 опубликованных файлов результатов, кроме самого перечня; published-artifacts.json — хеши HTML и авторских исходников.
 
-MLP-часть завершена, матричная часть частичная. Issue #99 и PR #140 остаются открытыми; PR сохраняет статус draft.`,
+Временные сравнения T и E и матричный пакет остаются неполными.`,
 ].join('\n\n');
 fs.writeFileSync(path.join(here, '..', 'ISSUE_99_LOCAL_2.md'), document + '\n');

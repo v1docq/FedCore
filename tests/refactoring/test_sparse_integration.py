@@ -197,3 +197,76 @@ def test_reference_ffn_checkpoint_preserves_nested_compact_projections(tmp_path,
     corrupted['architecture']['children']['up_proj']['config']['out_features'] = 3
     with pytest.raises(CheckpointError):
         manager.restore(corrupted)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_bias_free_rank_zero_mlp_roundtrip(tmp_path, dtype):
+    from fedcore.algorithm.low_rank.coupled_layers import ReferenceMLP
+
+    model = ReferenceMLP(8, 8, bias=False, dtype=dtype).eval()
+    x = torch.arange(-32, 32, dtype=dtype).reshape(8, 8) / 32
+    options = HASSLEFreeSpec(structure=NMStructure(rank=0), outer_steps=1, inner_steps=0)
+    compact = transform_sparse(model, "hassle_free", options, calibration=x).model
+    assert not list(compact.parameters())
+    manager = CheckpointManager(tmp_path)
+    restored = manager.deserialize_from_bytes(manager.serialize_to_bytes(compact))
+    assert not list(restored.parameters())
+    assert all(type(p) is PackedNMLinear and p.values.dtype == dtype for p in restored.children())
+    torch.testing.assert_close(restored.state_dict(), compact.state_dict(), rtol=0, atol=0)
+    torch.testing.assert_close(restored(x), compact(x), rtol=0, atol=0)
+
+
+def test_module_list_preserves_empty_slots_and_aliases(tmp_path):
+    shared = nn.Linear(2, 2)
+    model = nn.ModuleList([nn.Identity(), None, shared, shared, None])
+    manager = CheckpointManager(tmp_path)
+    data = manager.serialize_to_bytes(model)
+    restored = manager.deserialize_from_bytes(data)
+    assert len(restored) == len(model)
+    assert type(restored[0]) is nn.Identity
+    assert restored[1] is restored[-1] is None
+    assert type(restored[2]) is nn.Linear and restored[2] is restored[3]
+    torch.testing.assert_close(restored.state_dict(), model.state_dict(), rtol=0, atol=0)
+    payload = torch.load(io.BytesIO(data), weights_only=True)
+    payload["architecture"]["children"].pop("1", None)
+    with pytest.raises(CheckpointError):
+        manager.restore(payload)
+
+
+@pytest.mark.parametrize("defect", ["inputs", "outputs", "weight", "bias", "count", "empty_expert"])
+def test_moe_checkpoint_rejects_inconsistent_live_router(tmp_path, defect):
+    from fedcore.algorithm.pruning.sparse.moe import ReferenceMoE
+
+    model = ReferenceMoE(4, 6, 2, top_k=1, router_bias=True)
+    if defect == "inputs":
+        model.router = nn.Linear(5, 2)
+    elif defect == "outputs":
+        model.router = nn.Linear(4, 3)
+    elif defect == "weight":
+        model.router.weight = nn.Parameter(torch.zeros(3, 4))
+    elif defect == "bias":
+        model.router.bias = nn.Parameter(torch.zeros(3))
+    elif defect == "count":
+        del model.experts[1]
+    else:
+        model.experts[1] = None
+    with pytest.raises(CheckpointError, match="MoE"):
+        CheckpointManager(tmp_path).serialize_to_bytes(model)
+
+
+@pytest.mark.parametrize("defect", ["inputs", "outputs", "bias"])
+def test_restore_checks_router_against_config_even_if_state_matches(tmp_path, defect):
+    from fedcore.algorithm.pruning.sparse.moe import ReferenceMoE
+
+    model = ReferenceMoE(4, 6, 2, top_k=1, dtype=torch.float64)
+    manager = CheckpointManager(tmp_path)
+    payload = torch.load(io.BytesIO(manager.serialize_to_bytes(model)), weights_only=True)
+    args = payload["architecture"]["children"]["router"]["args"]
+    if defect == "bias":
+        payload["architecture"]["config"]["router_bias"] = True
+    else:
+        args["in_features" if defect == "inputs" else "out_features"] += 1
+        payload["state_dict"]["router.weight"] = torch.zeros(
+            args["out_features"], args["in_features"], dtype=torch.float64)
+    with pytest.raises(CheckpointError, match="MoE"):
+        manager.restore(payload)

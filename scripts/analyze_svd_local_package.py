@@ -168,6 +168,24 @@ def analyze(source, destination):
     recovery = read(source / "recovery.json")
     timing = read(source / "timing.json")
     ledger = read(source / "ledger.json")
+    protocol_id = protocol.get("protocol_sha256")
+    if (not isinstance(protocol_id, str) or not protocol_id
+            or any(packet.get("protocol_sha256") != protocol_id for packet in (transforms, timing, ledger))):
+        raise ValueError("Transform, timing and ledger records must name the same protocol")
+    attempts = protocol["transforms"]
+    transform_specs = [row["spec"] for row in transforms["rows"]]
+    case_ids = [spec["case_id"] for spec in transform_specs]
+    if (attempts["maximum_attempts"] != 27 or len(case_ids) != 27
+            or any(not isinstance(case_id, str) or not case_id for case_id in case_ids)
+            or len(set(case_ids)) != 27 or transforms.get("transform_attempts") != 27
+            or ledger.get("transform_attempts") != 27):
+        raise ValueError("The complete pilot requires 27 unique recorded transforms")
+    specs_by_case = dict(zip(case_ids, transform_specs))
+    if any(specs_by_case.get(spec["case_id"]) != spec for spec in attempts["initial"]):
+        raise ValueError("A predeclared transform differs from its protocol")
+    selected = transforms["selected_weighted"]
+    if specs_by_case.get(selected["case_id"]) != selected:
+        raise ValueError("The selected weighted transform differs from its recorded case")
     planned_sessions = {job["session_id"]: job for job in protocol["timing_schedule"]}
     observed_sessions = [row["job"]["session_id"] for row in timing["sessions"]]
     if len(observed_sessions) != 132 or len(set(observed_sessions)) != 132 or set(observed_sessions) != planned_sessions.keys():

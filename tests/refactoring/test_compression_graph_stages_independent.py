@@ -176,6 +176,25 @@ def test_public_put_cannot_relabel_a_snapshot_from_another_source(field, value):
     assert store.used_bytes == 32 and store.refs == (ref,)
 
 
+def test_exported_moment_keeps_the_batch_size_under_which_it_was_observed():
+    model = nn.Sequential(nn.BatchNorm1d(2, track_running_stats=False), nn.Linear(2, 2)).double().eval()
+    inputs = torch.tensor([[0., 0.], [1., 1.], [10., 0.], [11., 1.]], dtype=torch.float64)
+    graph = prepare_fixed_graph(model, inputs, rank=1, batch_size=2, executor="staged_fixed_recipe_v1")
+    source, destination = StatisticsStore(128), StatisticsStore(128)
+    result = execute_fixed_graph(model, inputs, graph, store=source)
+    ref = result.statistic_refs[0]
+    snapshot = source.read(ref, expected=ref.provenance)
+    changed = replace(ref.provenance, batch_size=4)
+    with pytest.raises(ArtifactStoreError) as caught:
+        destination.put(changed, snapshot)
+    assert _codes(caught.value) == {"StaleArtifact"}
+    assert destination.used_bytes == 0 and not destination.refs
+
+    transferred = destination.put(ref.provenance, snapshot)
+    torch.testing.assert_close(destination.read(transferred, expected=ref.provenance).tensors[0],
+                               snapshot.tensors[0], rtol=0, atol=0)
+
+
 def _inputs():
     generator = torch.Generator().manual_seed(741)
     return torch.randn((13, 4), generator=generator, dtype=torch.float64) * torch.tensor([.2, 2., 1., 4.]) + .7
@@ -453,6 +472,76 @@ def test_copies_and_solver_workspace_are_admitted_together_before_allocation(mon
         execute_fixed_graph(model, inputs, graph, store=store)
     assert "ResourceLimitExceeded" in _codes(caught.value)
     assert store.used_bytes == 0 and not store.refs
+
+
+def test_staged_copy_admission_counts_the_full_backing_storage_of_a_buffer(monkeypatch):
+    import psutil
+    import fedcore.algorithm.low_rank.staged_execution as stages
+
+    model, inputs = nn.Linear(2, 2, bias=False), torch.eye(2)
+    model.register_buffer("window", torch.zeros(1024)[:1])
+    rss, reserve = 8 * 1024**2, 64 * 1024**2
+    graph = _prepare(model, inputs, max_peak_bytes=rss + reserve + 1024, max_workspace_bytes=1024**2)
+    store = StatisticsStore(128)
+    monkeypatch.setattr(psutil.Process, "memory_info", lambda self: SimpleNamespace(rss=rss))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("The buffer's backing storage exceeds the copy allowance")
+
+    monkeypatch.setattr(stages, "deepcopy", forbidden)
+    with pytest.raises(CompressionGraphError) as caught:
+        execute_fixed_graph(model, inputs, graph, store=store)
+    assert _codes(caught.value) == {"ResourceLimitExceeded"}
+    assert store.used_bytes == 0 and not store.refs
+
+
+def test_weighted_report_includes_parameters_and_registered_buffers():
+    model = nn.Sequential(nn.BatchNorm1d(4), nn.Linear(4, 4)).eval()
+    inputs = torch.eye(4)
+    result = execute_fixed_graph(model, inputs, _prepare(model, inputs), store=StatisticsStore(1024))
+    report = result.legacy_result.evidence
+
+    def stored_bytes(module):
+        return sum(tensor.numel() * tensor.element_size()
+                   for tensor in (*module.parameters(), *module.buffers()))
+
+    assert report["tensor_bytes_before"] == stored_bytes(model)
+    assert report["tensor_bytes_after"] == stored_bytes(result.model)
+    assert result.evidence["actual_stages"][-1]["tensor_bytes"] == report["tensor_bytes_after"]
+
+
+def test_noncontiguous_linear_observation_budgets_copy_and_moment_together(monkeypatch):
+    import fedcore.algorithm.low_rank.staged_execution as stages
+
+    class SwapBatchAndTime(nn.Module):
+        def forward(self, data):
+            return data.transpose(0, 1)
+
+    model = nn.Sequential(SwapBatchAndTime(), nn.Linear(2, 2, bias=False))
+    inputs = torch.linspace(-1, 1, 16 * 64 * 2).reshape(16, 64, 2)
+    patch_bytes = inputs.numel() * inputs.element_size()
+    store = StatisticsStore(128)
+
+    def prepared(workspace):
+        return prepare_fixed_graph(model, inputs, rank=1, batch_size=16,
+                                   executor="staged_fixed_recipe_v1", max_workspace_bytes=workspace)
+
+    with monkeypatch.context() as guard:
+        def forbidden(*args, **kwargs):
+            pytest.fail("Observation copy reached before combined workspace admission")
+
+        guard.setattr(stages, "_patch_rows", forbidden)
+        with pytest.raises(CompressionGraphError) as caught:
+            execute_fixed_graph(model, inputs, prepared(patch_bytes), store=store)
+        assert _codes(caught.value) == {"ResourceLimitExceeded"}
+    assert store.used_bytes == 0 and not store.refs
+
+    result = execute_fixed_graph(model, inputs, prepared(2 * patch_bytes), store=store)
+    ref = result.statistic_refs[0]
+    rows = inputs.reshape(-1, 2).double()
+    expected = rows.T @ rows / len(rows)
+    torch.testing.assert_close(store.read(ref, expected=ref.provenance).tensors[0],
+                               expected, rtol=1e-12, atol=1e-12)
 
 
 @pytest.mark.parametrize("recipe", ["weighted_svd", "asvd"])

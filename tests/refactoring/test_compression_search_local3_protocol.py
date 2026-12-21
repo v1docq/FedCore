@@ -1,4 +1,6 @@
 """Independent serial budget, resource coverage and session partition laws."""
+import hashlib
+import json
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -83,6 +85,64 @@ def test_unexpected_watchdog_exception_closes_worker_before_escape(tmp_path):
                     raise OSError("resource publication failed")
     kill.assert_called_once()
     assert (tmp_path/"emergency-cleanup.json").exists()
+
+
+@pytest.mark.parametrize("change", ["none", "same_count", "missing_digest"])
+def test_finalization_binds_the_audited_attempt_journals(tmp_path, monkeypatch, change):
+    from fedcore.experiments import compression_search_local3 as parent
+
+    monkeypatch.setattr(parent, "verify_frozen", lambda protocol: None)
+    monkeypatch.setattr(parent.time, "perf_counter", lambda: 100.)
+    protocol = dict(protocol_sha256="frozen", package_started_at=0.)
+    ledger = dict(status="awaiting_file_audit", computation_status="partial",
+                  stages=[dict(stage="finalize", deadline=200.)])
+    parent.write_json(tmp_path/"protocol.json", protocol)
+    parent.write_json(tmp_path/"resource-ledger.json", ledger)
+    records = {}
+    for kind in ("mlp", "matrix"):
+        raw = b'{"solution_id":"first","attempt":1}\n'
+        (tmp_path/f"{kind}-attempts.jsonl").write_bytes(raw)
+        records[kind] = hashlib.sha256(raw).hexdigest()
+    audit = dict(status="passed", protocol_sha256="frozen", counts=dict(mlp=1, matrix=1),
+                 journal_sha256=records)
+    if change == "same_count":
+        (tmp_path/"mlp-attempts.jsonl").write_bytes(b'{"solution_id":"other","attempt":1}\n')
+    elif change == "missing_digest":
+        audit.pop("journal_sha256")
+    path = tmp_path/"audit.json"
+    parent.write_json(path, audit)
+
+    if change == "none":
+        result = parent.finalize_package(tmp_path, path)
+        assert result["status"] == "partial" and result["finalization_within_deadline"]
+        assert result["journal_sha256"] == records
+        assert (tmp_path/"validation/independent-audit.json").read_bytes() == path.read_bytes()
+    else:
+        with pytest.raises(RuntimeError, match="audit|journal"):
+            parent.finalize_package(tmp_path, path)
+        assert json.loads((tmp_path/"resource-ledger.json").read_text()) == ledger
+        assert not (tmp_path/"validation").exists()
+
+
+def test_published_inventory_is_read_from_pinned_archive_and_checked(tmp_path, monkeypatch):
+    from fedcore.experiments import compression_search_local3 as parent
+    from fedcore.experiments.compression_search_archive import ARCHIVE_REVISION
+
+    raw = b'[{"path":"sources/19901/manifest.json","sha256":"example"}]'
+    digest = hashlib.sha256(raw).hexdigest()
+    monkeypatch.setattr(parent, "REPO", tmp_path)
+    monkeypatch.setattr(parent, "PUBLISHED_INVENTORY_SHA256", digest)
+
+    def read_blob(command, **options):
+        assert command == ("git", "cat-file", "blob", f"{ARCHIVE_REVISION}:{parent.PUBLISHED_INVENTORY}")
+        assert options["cwd"] == tmp_path
+        return raw
+
+    monkeypatch.setattr(subprocess, "check_output", read_blob)
+    assert parent._published_inventory() == (json.loads(raw), digest)
+    monkeypatch.setattr(parent, "PUBLISHED_INVENTORY_SHA256", "0"*64)
+    with pytest.raises(RuntimeError, match="Archived evidence changed"):
+        parent._published_inventory()
 
 
 def test_missing_session_and_partial_control_remain_visible():
