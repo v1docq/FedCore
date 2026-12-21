@@ -149,15 +149,19 @@ def unchanged_reuse_paths(old_code, new_code):
     """AST evidence for the exact reused entrypoints, ignoring line numbers."""
     def extract(source):
         functions = {node.name: node for node in ast.parse(source).body if isinstance(node, ast.FunctionDef)}
-        names = ("_toy", "composition_job", "_source_evaluator", "_run_job")
+        names = ("_toy", "composition_job", "_source_evaluator", "_run_job", "worker", "read_json", "write_json")
         selected = {name: ast.dump(functions[name], include_attributes=False) for name in names}
         function = functions["execute_job"]
-        for node in function.body:
+        for index, node in enumerate(function.body):
             if (isinstance(node, ast.If) and isinstance(node.test, ast.Compare)
                     and isinstance(node.test.left, ast.Name) and node.test.left.id == "kind"
                     and len(node.test.comparators) == 1 and isinstance(node.test.comparators[0], ast.Constant)
                     and node.test.comparators[0].value == "oracle"):
                 selected["oracle_branch"] = ast.dump(node, include_attributes=False)
+                # The worker dispatches G5 and chooses the catalog before the oracle branch.
+                function.body = function.body[:index]
+                selected["execute_job_prefix"] = ast.dump(function, include_attributes=False)
+                break
         if "oracle_branch" not in selected:
             raise RuntimeError("Cannot identify the complete oracle execution branch")
         return selected
@@ -165,6 +169,12 @@ def unchanged_reuse_paths(old_code, new_code):
     if before != after:
         raise RuntimeError("Reused execution path changed: " + ", ".join(name for name in before if before[name] != after[name]))
     return {name: hashlib.sha256(value.encode()).hexdigest() for name, value in after.items()}
+
+
+def _historical_record_digest(seed):
+    from .compression_search_archive import historical_record
+    _, digest = historical_record(REPO, seed)
+    return digest
 
 
 def _reuse_unaffected(directory, output, old_protocol, new_protocol, old_ledger):
@@ -207,14 +217,15 @@ def _reuse_unaffected(directory, output, old_protocol, new_protocol, old_ledger)
             artifact = Path(row["artifact_path"])
             if hashlib.sha256(artifact.read_bytes()).hexdigest() != row["checkpoint_sha256"]:
                 raise RuntimeError("Reused oracle checkpoint digest mismatch")
-        if record["kind"] == "oracle" and len(result.get("evaluations", [])) != 80:
-            raise RuntimeError("Oracle reuse requires the complete frozen 80-solution catalog")
         if record["kind"] == "oracle":
+            from .compression_search_analysis import TUNED_SOLUTION_IDS
+            rows = result.get("evaluations", [])
+            if len(rows) != len(TUNED_SOLUTION_IDS) or {row.get("solution_id") for row in rows} != TUNED_SOLUTION_IDS:
+                raise RuntimeError("Oracle reuse requires the complete frozen 80-solution catalog")
             manifest = read_json(source / "source-manifest.json")
             if hashlib.sha256(Path(manifest["source_path"]).read_bytes()).hexdigest() != manifest["checkpoint_sha256"]:
                 raise RuntimeError("Reused oracle model source changed")
-            historical_record = REPO / f"docs/svd_compression/results/local-2026-10-13/runs/mlp-seed-{manifest['seed']}.json"
-            if hashlib.sha256(historical_record.read_bytes()).hexdigest() != manifest["historical_record_sha256"]:
+            if _historical_record_digest(manifest["seed"]) != manifest["historical_record_sha256"]:
                 raise RuntimeError("Reused source/role/preprocessing manifest changed")
         hashes = {path.relative_to(source).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
             for path in sorted(source.rglob("*")) if path.is_file()}
@@ -258,6 +269,8 @@ def run_package(output, historical_root, *, resume_from=None, resume_reason="arc
                 else "Restore conservation of valid skipped population; repeat all search comparisons"),
             "correction_kind": resume_reason,
             "prior_attempts": count_attempts(prior), "new_free_budget": False}
+    for seed in (41, 42, 43):
+        _historical_record_digest(seed)
     output = Path(output).resolve()
     output.mkdir(parents=True, exist_ok=False)
     (output / "tmp").mkdir()
@@ -306,10 +319,17 @@ def run_package(output, historical_root, *, resume_from=None, resume_reason="arc
                 break
         else:
             selections = freeze_selections(output)
-            write_json(output / "selected.json", selections)
+            selection_path = output / "selected.json"
+            write_json(selection_path, selections)
+            selected_bytes = selection_path.read_bytes()
+            if json.loads(selected_bytes) != selections:
+                raise RuntimeError("Selected IDs changed during freeze")
+            selection_digest = hashlib.sha256(selected_bytes).hexdigest()
             for seed in (41, 42, 43):
+                if selection_path.read_bytes() != selected_bytes:
+                    raise RuntimeError("Selected IDs changed before test opening")
                 job = {"job": f"finalize-{seed}", "kind": "finalize", "model_seed": seed, "hard_seconds": 300,
-                    "selections_sha256": hashlib.sha256((output / "selected.json").read_bytes()).hexdigest()}
+                    "selections_sha256": selection_digest}
                 record = _run_job(output, job, protocol, started)
                 ledger["jobs"].append(record)
                 write_json(output / "resource-ledger.json", ledger)
@@ -520,9 +540,10 @@ def execute_job(job):
         return order_job(job, source, evaluator.ledger)
     if kind == "finalize":
         path = Path(job["output"]) / "selected.json"
-        if hashlib.sha256(path.read_bytes()).hexdigest() != job["selections_sha256"]:
+        selected_bytes = path.read_bytes()
+        if hashlib.sha256(selected_bytes).hexdigest() != job["selections_sha256"]:
             raise PackageFatal("Selected IDs changed before test opening")
-        selected = read_json(path)
+        selected = json.loads(selected_bytes)
         splits, _ = historical_splits(source.seed, job["repo"], include_test=True)
         test = splits["test"]
         evaluator.ledger.charge("final_baseline_test", f"M0-{source.seed}")
@@ -579,12 +600,11 @@ def composition_job(job):
                 "contract_accepted": contract.accepted, "production_accepted": permitted,
                 "execution_accepted": actual.accepted, "production_rejection": str(checked) if not permitted else None,
                 "reference_rejection": None if actual.rejection is None else asdict(actual.rejection)}
-            structural_mismatch = contract.accepted != permitted or (actual.rejection is not None
-                and actual.rejection.category == "structural" and contract.accepted)
+            disagreement = not (contract.accepted == permitted == actual.accepted)
             nonstructural_failure = actual.rejection is not None and actual.rejection.category != "structural"
-            if structural_mismatch or nonstructural_failure:
+            if disagreement or nonstructural_failure:
                 append_event(Path(job["directory"]) / "composition-events.jsonl", row)
-                category = "structural_admissibility_disagreement" if structural_mismatch else actual.rejection.category
+                category = actual.rejection.category if nonstructural_failure else "structural_admissibility_disagreement"
                 raise PackageFatal(f"{category} in {case.case_id}: {row}")
             if permitted:
                 production = execute_composition(model, checked)

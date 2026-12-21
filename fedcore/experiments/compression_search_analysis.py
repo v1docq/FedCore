@@ -8,6 +8,7 @@ worker-launch clock. Writing/publication remains the caller's responsibility.
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+import hashlib
 from itertools import product
 import json
 import math
@@ -20,6 +21,31 @@ REFERENCE_AREA = 2.1
 DENSE_BYTES = 49_416
 BYTE_CAPS = (14_824, 29_649, 42_003)
 COMMON_BYTES = (12_488, 22_792, 39_112)
+
+
+def _frozen_tuned_ids():
+    """Encode the exact schema-1 catalog independently of the ML runtime."""
+    choices = []
+    for rank in (8, 16):
+        common = dict(rank=rank, representation="two_layers", centering="none", bias_policy="preserve")
+        choices.append(("weighted_svd", dict(common, policy=dict(ridge=0., rcond=None,
+                                                               nullspace_policy="support_only"))))
+        for alpha in (.25, .5):
+            choices.append(("asvd", dict(common, spec=dict(alpha=alpha, abs_mode="abs_mean",
+                                                         epsilon=0., zero_policy="support_only"))))
+        choices.append(("afm", dict(common, centering="output_mean", bias_policy="affine_mean_correction")))
+    identifiers = set()
+    for paths in (("0",), ("2",), ("0", "2")):
+        for selected in product(choices, repeat=len(paths)):
+            genes = [dict(aliases=[path], recipe=recipe, choice=choice, recovery="none")
+                     for path, (recipe, choice) in zip(paths, selected)]
+            payload = json.dumps(dict(schema_version=1, genes=genes), sort_keys=True,
+                                 allow_nan=False, separators=(",", ":"))
+            identifiers.add(hashlib.sha256(payload.encode()).hexdigest())
+    return frozenset(identifiers)
+
+
+TUNED_SOLUTION_IDS = _frozen_tuned_ids()
 
 
 def _finite(value):
@@ -209,12 +235,15 @@ class _Reader:
         return result
 
 
-def _merge_rows(first, second):
-    rows = {}
+def _merge_rows(first, second, reader, path):
+    rows, conflicts = {}, set()
     for row in first + second:
         key = (row.get("global_attempt"), row.get("solution_id"), row.get("started_at"))
-        rows[key] = row
-    return _ordered(list(rows.values()))
+        previous = rows.setdefault(key, row)
+        if previous != row:
+            reader.issue("conflicting_evaluation", path, first=previous, second=row)
+            conflicts.add(key)
+    return _ordered([row for key, row in rows.items() if key not in conflicts])
 
 
 def _load_jobs(output, reader, protocol, ledger):
@@ -228,7 +257,8 @@ def _load_jobs(output, reader, protocol, ledger):
         result = reader.json(directory / "result.json") or {}
         resource = reader.json(directory / "resources.json") or resources.get(name, {})
         rows = _merge_rows(result.get("evaluations", []),
-                           [row for row in reader.lines(directory / "events.jsonl") if row.get("event") == "evaluation"])
+                           [row for row in reader.lines(directory / "events.jsonl") if row.get("event") == "evaluation"],
+                           reader, directory)
         for row in rows:
             if row.get("status") == "finite" and evaluation_point(row) is None:
                 reader.issue("invalid_finite_fitness", directory, global_attempt=row.get("global_attempt"))
@@ -275,7 +305,7 @@ def _run_analysis(item, oracle, attempts):
         "mode": info.get("mode"), "budget": info.get("budget"), "deadline": deadline,
         "worker_started_at": parent_started, "stop_reason": search.get("stop_reason"),
         "engine": search.get("engine"), "catalog_size": catalog_size,
-        "complete": completed_successfully and (len({value["solution_id"] for value in finite}) == 80 if is_oracle else True),
+        "complete": completed_successfully and ({value["solution_id"] for value in finite} == TUNED_SOLUTION_IDS if is_oracle else True),
         "charged_evaluations": search.get("charged_evaluations", len(full_attempts) or len(rows)),
         "full_evaluations_started": len(full_attempts) if attempts else None,
         "full_evaluations_completed": len(rows), "finite_completed": len(all_finite),
@@ -449,9 +479,15 @@ def _cache_pairs(jobs):
             if fields:
                 mismatches.append({"index": index, "fields": fields})
         for branch, requests in (("A", first), ("B", second)):
+            seen_finite = set()
             for index, row in enumerate(requests):
+                expected_hit = branch == "A" and row.get("solution_id") in seen_finite
+                if row.get("cache_hit") is not expected_hit:
+                    mismatches.append({"branch": branch, "index": index, "fields": ["cache_hit"]})
                 if row.get("cache_hit") and row.get("status") != "finite":
                     mismatches.append({"branch": branch, "index": index, "fields": ["nonfinite_cache_hit"]})
+                if row.get("status") == "finite":
+                    seen_finite.add(row.get("solution_id"))
         counts_a, counts_b = Counter(row.get("solution_id") for row in first), Counter(row.get("solution_id") for row in second)
         complete = bool(a and b and len(first) == len(second) == 48 and len(counts_a) == len(counts_b) == 12
             and set(counts_a.values()) == set(counts_b.values()) == {4}
@@ -460,6 +496,8 @@ def _cache_pairs(jobs):
             mismatches.append({"fields": ["frozen_48_request_stream"]})
         if complete:
             for branch, item, requests in (("A", a, first), ("B", b, second)):
+                if "cache_enabled" in item["result"] and item["result"]["cache_enabled"] is not (branch == "A"):
+                    mismatches.append({"branch": branch, "fields": ["cache_enabled"]})
                 expected_evaluations = len(requests) - sum(row.get("cache_hit") is True for row in requests)
                 if len(item["rows"]) != expected_evaluations:
                     mismatches.append({"branch": branch, "fields": ["full_evaluation_total"],
@@ -532,8 +570,11 @@ def build_analysis(output):
             rows = finite_evaluations(item["rows"])
             accepted = [row for row in rows if row.get("quality_accepted") is True]
             seed = item["result"].get("model_seed", item["job"].get("model_seed"))
+            ids = {row["solution_id"] for row in rows}
+            if ids - TUNED_SOLUTION_IDS:
+                reader.issue("oracle_catalog_mismatch", item["name"], unexpected=sorted(ids - TUNED_SOLUTION_IDS))
             oracle[seed] = {"hypervolume": _hv(rows), "accepted_hypervolume": _hv(accepted),
-                "complete": item["result"].get("status") == "succeeded" and len({row["solution_id"] for row in rows}) == 80}
+                "complete": item["result"].get("status") == "succeeded" and ids == TUNED_SOLUTION_IDS}
     runs, frontiers, finite_by_job = [], [], {}
     for item in jobs:
         if item["kind"] in ("oracle", "search"):
